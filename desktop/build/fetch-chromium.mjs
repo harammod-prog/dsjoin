@@ -27,7 +27,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -90,8 +90,16 @@ function extract(zipPath, into) {
   fs.mkdirSync(into, { recursive: true });
   if (process.platform === 'win32') {
     // Expand-Archive is present on every supported Windows; no extra tooling.
-    execFileSync('powershell', ['-NoProfile', '-Command',
-      `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${into}' -Force`],
+    //
+    // NO -Force. Windows PowerShell 5.1 runs on .NET Framework, whose
+    // ZipFile.ExtractToDirectory has no 3-argument overwrite overload, so
+    // -Force makes the cmdlet fail with
+    //   Cannot find an overload for "ExtractToDirectory" and the argument count: "3".
+    // `into` is a directory this function just created, so there is nothing to
+    // overwrite and nothing to force.
+    execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+      `$ErrorActionPreference='Stop'; ` +
+      `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${into}'`],
       { stdio: 'inherit' });
   } else {
     // ditto preserves macOS bundle metadata and the executable bit; unzip does
@@ -117,7 +125,17 @@ async function main() {
   console.log(`exe      : <dest>/${exeRel}`);
   if (CHECK_ONLY) { console.log('\n--check: nothing downloaded.'); return; }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cft-'));
+  // Stage inside the DESTINATION's own filesystem, not os.tmpdir(). On a
+  // GitHub Windows runner TEMP is on C: while the workspace is on D:, and
+  // fs.renameSync cannot move between devices:
+  //   EXDEV: cross-device link not permitted, rename
+  //   'C:\Users\RUNNER~1\AppData\Local\Temp\cft-IQjuSL\x'
+  //   -> 'D:\a\dsjoin\dsjoin\desktop\resources\chromium'
+  // Staging beside the destination keeps the final move on one volume, where
+  // rename is also atomic and instant rather than a 300 MB copy.
+  const parent = path.dirname(DEST);
+  fs.mkdirSync(parent, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(parent, '.cft-'));
   const zipPath = path.join(tmpDir, 'chrome.zip');
 
   console.log('\ndownloading...');
@@ -138,7 +156,18 @@ async function main() {
 
   fs.rmSync(DEST, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(DEST), { recursive: true });
-  fs.renameSync(root, DEST);
+  try {
+    fs.renameSync(root, DEST);
+  } catch (err) {
+    // Belt and braces for the EXDEV case above. Staging beside the destination
+    // should make this unreachable, but a TEMP override or a junctioned path
+    // can still put the two on different volumes, and a 300 MB copy is a much
+    // better outcome than a failed build.
+    if (err.code !== 'EXDEV') throw err;
+    console.log('  (cross-device: copying instead of renaming)');
+    fs.cpSync(root, DEST, { recursive: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 
   const exe = path.join(DEST, exeRel);
   if (!fs.existsSync(exe)) {

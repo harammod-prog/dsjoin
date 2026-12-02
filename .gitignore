@@ -118,3 +118,8 @@ mainORIGINALBEFOREUPDATE.py
 servers.txt
 extensions/bomba-rejoin/preset.json
 extensions/bomba-rejoin/data/joinmap.json
+
+# fetch-chromium.mjs stages the download beside its destination (see that
+# file for the EXDEV reason). Cleaned up on success; ignored if a crash
+# leaves one behind.
+desktop/resources/.cft-*
