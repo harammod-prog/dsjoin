@@ -98,3 +98,23 @@ tmp/
 * copy */
 oldpys/
 mainORIGINALBEFOREUPDATE.py
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  TRACKED-BUT-LOCAL FILES
+#  These three ship as EMPTY templates so a fresh clone starts with no data,
+#  but every local run fills them with operator data:
+#    servers.txt                            - the target list (730 invites here)
+#    extensions/bomba-rejoin/preset.json    - rewritten each launch from
+#                                             BOMBA_ACCESS_CODE in .env
+#    extensions/bomba-rejoin/data/joinmap.json
+#  A first push leaked the live BOMBA access code this way, so each is also
+#  marked skip-worktree locally (see scripts note below) — git then never sees
+#  the local edits and cannot stage them. Re-apply after a fresh clone with:
+#    git update-index --skip-worktree servers.txt \
+#        extensions/bomba-rejoin/preset.json \
+#        extensions/bomba-rejoin/data/joinmap.json
+#  Undo with --no-skip-worktree if a template itself needs changing.
+# ─────────────────────────────────────────────────────────────────────────────
+servers.txt
+extensions/bomba-rejoin/preset.json
+extensions/bomba-rejoin/data/joinmap.json
