@@ -34,8 +34,13 @@ jobs:
             os: macos-latest
             cft: mac-arm64
             eb: --mac --arm64
-          - label: macos-x64            # macos-13 is the last Intel runner
-            os: macos-13
+          # Intel macOS. NOT macos-13: that image was retired on 2025-12-04, and a
+          # job requesting it never gets a runner — it sits "queued" forever
+          # rather than failing, which is how it went unnoticed for four runs
+          # here. macos-15-intel is GitHub's replacement x86_64 label. Intel
+          # macOS support ends when the macOS 15 image retires in autumn 2027.
+          - label: macos-x64
+            os: macos-15-intel
             cft: mac-x64
             eb: --mac --x64
 
