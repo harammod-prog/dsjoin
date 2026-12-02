@@ -73,7 +73,14 @@ jobs:
       - name: Freeze backend (macOS)
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --noconfirm --distpath dist-python --workpath desktop/build/_work \
+          # --distpath is the REPO ROOT, not "dist-python". botapi.spec sets
+          # COLLECT(name='dist-python'), so PyInstaller creates the dist-python
+          # folder itself under whatever distpath it is given. Passing
+          # "dist-python" here produced dist-python/dist-python/botapi, and the
+          # verify step rightly found no backend. build-python.ps1 passes
+          # $DistRoot = $RepoRoot for exactly this reason.
+          pyinstaller --noconfirm --clean --distpath . \
+                      --workpath desktop/build/_work \
                       desktop/build/botapi.spec
           # Seed the empty data files the app expects beside the binary. These
           # are placeholders on purpose: a released build ships no operator data.
@@ -85,9 +92,21 @@ jobs:
       - name: Verify the frozen backend starts
         shell: bash
         run: |
-          test -e dist-python/botapi.exe || test -e dist-python/botapi \
-            || { echo "no frozen backend produced"; exit 1; }
-          echo "frozen backend present"
+          # Print the tree BEFORE asserting. The first version of this step only
+          # said "no frozen backend produced", which hid a wrong --distpath for
+          # several runs by never showing where the binary actually went.
+          echo "--- dist-python ---"
+          ls -la dist-python 2>/dev/null || echo "(dist-python does not exist)"
+          BIN=""
+          for cand in dist-python/botapi.exe dist-python/botapi; do
+            if [ -f "$cand" ]; then BIN="$cand"; break; fi
+          done
+          if [ -z "$BIN" ]; then
+            echo "::error::no frozen backend binary found under dist-python/"
+            find . -maxdepth 4 -name 'botapi*' -not -path './desktop/build/_work/*' || true
+            exit 1
+          fi
+          echo "frozen backend: $BIN ($(du -m "$BIN" | cut -f1) MB)"
 
       # ── The browser ────────────────────────────────────────────────────────
       # Not vendored in git. Each runner pulls the Chrome for Testing build for
