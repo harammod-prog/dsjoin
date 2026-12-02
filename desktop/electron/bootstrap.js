@@ -214,6 +214,15 @@ function findPlaywrightChromium() {
     const localAppData = env('LOCALAPPDATA') || path.join(os.homedir(), 'AppData', 'Local');
     const roots = [];
     if (env('PLAYWRIGHT_BROWSERS_PATH')) roots.push(env('PLAYWRIGHT_BROWSERS_PATH'));
+    // Playwright's cache location is per-platform. Only the Windows path was
+    // listed here, so on macOS this fallback searched
+    // ~/AppData/Local/ms-playwright — a directory that cannot exist there — and
+    // always returned null, silently removing a browser the user may well have.
+    if (process.platform === 'darwin') {
+      roots.push(path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'));
+    } else if (process.platform === 'linux') {
+      roots.push(path.join(os.homedir(), '.cache', 'ms-playwright'));
+    }
     roots.push(path.join(localAppData, 'ms-playwright'));
 
     for (const root of roots) {
@@ -231,9 +240,22 @@ function findPlaywrightChromium() {
           return b.rev - a.rev;
         });
 
+      // The binary's name and depth inside a revision folder differ per
+      // platform: Windows has chrome-win64/chrome.exe, macOS ships an .app
+      // bundle (chrome-mac/Chromium.app/Contents/MacOS/Chromium), Linux has
+      // chrome-linux/chrome. Only the Windows shape was checked.
+      const RELS = process.platform === 'darwin'
+        ? [path.join('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+           path.join('chrome-mac', 'Google Chrome for Testing.app', 'Contents',
+                     'MacOS', 'Google Chrome for Testing')]
+        : process.platform === 'linux'
+          ? [path.join('chrome-linux', 'chrome'),
+             path.join('chrome-linux', 'headless_shell')]
+          : [path.join('chrome-win64', 'chrome.exe'),
+             path.join('chrome-win', 'chrome.exe')];
       for (const r of revisions) {
-        for (const subdir of ['chrome-win64', 'chrome-win']) {
-          const exe = path.join(root, r.name, subdir, 'chrome.exe');
+        for (const rel of RELS) {
+          const exe = path.join(root, r.name, rel);
           if (existsFile(exe)) return exe; // first complete install wins
         }
       }

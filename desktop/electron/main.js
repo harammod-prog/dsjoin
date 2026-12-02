@@ -68,12 +68,51 @@ function dataDir() {
  *
  * Returns { kind: 'bundled'|'system'|'none', cmd, args, detail, problems }.
  */
+// The frozen backend's filename is PLATFORM-SPECIFIC. PyInstaller emits
+// botapi.exe on Windows and a plain, extensionless `botapi` everywhere else —
+// the macOS CI log says so outright: "frozen backend: dist-python/botapi".
+// Hardcoding botapi.exe made the macOS app look for a file that does not exist,
+// fall through to hunting for a system Python, find none, and report
+// "API unreachable" while the backend sat beside it in the bundle, unused.
+const BACKEND_EXE = process.platform === 'win32' ? 'botapi.exe' : 'botapi';
+
+/**
+ * Make sure a bundled backend can actually be executed, and say so if it cannot.
+ *
+ * The published .dmg and .zip both record mode 0755 for
+ * Contents/Resources/python/botapi (verified by reading the release artifact's
+ * zip central directory), so this is normally a no-op. It matters when the .zip
+ * has been unpacked by a tool that discards POSIX modes — the file is then
+ * present but not executable, spawn fails with EACCES, and without this the app
+ * would blame a missing Python runtime for what is really a permissions bit.
+ */
+function ensureExecutable(p) {
+  if (process.platform === 'win32') return null;
+  try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return null;
+  } catch (_) {
+    try {
+      fs.chmodSync(p, 0o755);
+      fs.accessSync(p, fs.constants.X_OK);
+      return null;
+    } catch (e) {
+      return `${p} is not executable and chmod failed (${e.code || e.message}). `
+           + 'Re-extract the download with Finder, or run: chmod +x "' + p + '"';
+    }
+  }
+}
+
 function resolvePython() {
   // Packaged: extraResources maps ../dist-python -> resources/python, so the
-  // exe sits at <resourcesPath>/python/botapi.exe.
-  const bundled = path.join(RES, 'python', 'botapi.exe');
+  // binary sits at <resourcesPath>/python/<BACKEND_EXE>.
+  const bundled = path.join(RES, 'python', BACKEND_EXE);
   if (fileExists(bundled)) {
-    return { kind: 'bundled', cmd: bundled, args: [], detail: bundled, problems: [] };
+    const perm = ensureExecutable(bundled);
+    return {
+      kind: 'bundled', cmd: bundled, args: [], detail: bundled,
+      problems: perm ? [perm] : [],
+    };
   }
 
   const entry = path.join(PROJECT_DIR, '_run_api_only.py');
@@ -95,7 +134,7 @@ function resolvePython() {
 
   // Dev with no Python installed: use the frozen build from the repo if one has
   // been produced. Checked last so a normal dev box never runs a stale exe.
-  const devFrozen = path.join(PROJECT_DIR, 'dist-python', 'botapi.exe');
+  const devFrozen = path.join(PROJECT_DIR, 'dist-python', BACKEND_EXE);
   if (fileExists(devFrozen)) {
     return { kind: 'bundled', cmd: devFrozen, args: [], detail: devFrozen, problems: [] };
   }
@@ -294,8 +333,9 @@ async function startApi() {
     note('backend-error',
       'The backend cannot start: no Python runtime was found.\n' +
       pythonChoice.problems.map((p) => '  - ' + p).join('\n') + '\n' +
-      'Fix: reinstall using an installer built with dist-python\\botapi.exe included ' +
-      '(the bundled backend), or install Python 3.11+ from python.org and restart the app.');
+      `Fix: reinstall using an installer that includes the bundled backend ` +
+      `(dist-python/${BACKEND_EXE}), or install Python 3.11+ from python.org and ` +
+      `restart the app.`);
     return false;
   }
   note('log', `Backend runtime: ${pythonChoice.kind} — ${pythonChoice.detail}`);
