@@ -16,7 +16,7 @@ aiohttp==3.13.3
 websockets==15.0.1
 
 # --- AI providers: captcha reading and gate decisions ---
-google-genai==1.68.0        # `from google import genai`
+google-genai  # pinned to 1.65.0 by browser-use==0.12.2        # `from google import genai`
 anthropic==0.76.0
 g4f==7.3.3
 
@@ -24,10 +24,10 @@ g4f==7.3.3
 hcaptcha-challenger==0.19.0
 
 # --- Imaging (captcha screenshot cropping) ---
-pillow==12.3.0
+pillow  # pinned to 12.1.0 by browser-use==0.12.2
 
 # --- Configuration and utility ---
-python-dotenv==1.0.1
+python-dotenv  # pinned to 1.2.1 by browser-use==0.12.2
 tenacity==9.1.4
 loguru==0.7.3
 
@@ -41,4 +41,17 @@ loguru==0.7.3
 # Pinned here so a future matplotlib major cannot silently break a release.
 matplotlib==3.10.8
 opencv-python==4.13.0.92
-numpy==2.4.2
+numpy  # resolver-chosen (2.5.5 on py3.13); browser-use pins 2.4.1 only behind
+       # environment markers that do not apply here, so pinning it is unnecessary
+
+# NOTE ON PINNING
+# browser-use==0.12.2 pins all 63 of its dependencies with `==`, so pinning the
+# same packages here is a guaranteed conflict. The first attempt did exactly
+# that and both CI jobs died with
+#   browser-use 0.12.2 depends on google-genai==1.65.0
+#   ERROR: ResolutionImpossible
+# because this machine has google-genai 1.68.0 installed in violation of that
+# pin (`pip check` also flags click, openai, pillow and python-dotenv locally).
+# Packages inside browser-use's subtree are therefore listed WITHOUT a version:
+# pinning browser-use already makes them deterministic, and letting it choose
+# yields the one consistent resolution.
