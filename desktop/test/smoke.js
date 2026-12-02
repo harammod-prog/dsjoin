@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * smoke.js — dependency-free verification suite for the Bot Console desktop app.
+ * smoke.js — dependency-free verification suite for the BoyJoiner desktop app.
  *
  * Plain Node, no test framework, no npm installs. Run it with:
  *
@@ -781,7 +781,7 @@ function printTable() {
   const line = paint.dim('-'.repeat(6 + nameW + 3 + 2));
 
   console.log('');
-  console.log(paint.head('  Bot Console — smoke suite'));
+  console.log(paint.head('  BoyJoiner — smoke suite'));
   console.log(paint.dim('  app:  ' + APP_DIR));
   console.log(paint.dim('  repo: ' + REPO_DIR));
   console.log(paint.dim('  node: ' + process.version + ' on ' + process.platform));

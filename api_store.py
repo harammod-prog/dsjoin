@@ -1515,6 +1515,37 @@ def _is_pid_alive(pid: Optional[int]) -> bool:
     Native ctypes OpenProcess is microseconds and never blocks."""
     if not pid:
         return False
+
+    # If THIS process spawned the bot, ask the handle. poll() also reaps the
+    # child, so a bot that has exited cannot linger as a zombie — and on POSIX a
+    # zombie still answers kill(pid, 0), which would pin the dashboard to
+    # "running" forever with no way back.
+    try:
+        proc = _bot_proc
+        if proc is not None and int(proc.pid) == int(pid):
+            return proc.poll() is None
+    except Exception:
+        pass
+
+    # POSIX: signal 0 performs the existence and permission checks without
+    # sending anything. This branch is why the macOS build reported the bot as
+    # stopped while it was plainly running: the only checks here were
+    # ctypes.windll (which does not exist off Windows) and `tasklist` (a Windows
+    # command), so both raised and the function returned False unconditionally.
+    # /api/status then said running=false forever, the Control tab kept offering
+    # "Start Run" instead of Stop/Pause, and the dashboard showed
+    # "No workers running" during a healthy run.
+    if os.name != 'nt':
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True          # it exists; it just is not ours to signal
+        except Exception:
+            return False
+
     try:
         import ctypes
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -1532,7 +1563,9 @@ def _is_pid_alive(pid: Optional[int]) -> bool:
         finally:
             k32.CloseHandle(h)
     except Exception:
-        # Non-Windows / ctypes unavailable → fall back to the (slower) subprocess check.
+        # Windows only, and only if ctypes failed: tasklist is a Windows command.
+        # (Reaching this on another OS is impossible now — the POSIX branch above
+        # returns first — which is the whole point of the change.)
         try:
             out = subprocess.run(['tasklist', '/FI', f'PID eq {pid}'], capture_output=True,
                                   text=True, timeout=5)

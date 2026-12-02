@@ -1,5 +1,5 @@
 /* ============================================================================
-   Bot Console — renderer logic
+   BoyJoiner — renderer logic
    Vanilla ES module. No framework, no build step, no external resources.
 
    All API traffic goes through the preload bridge (window.api). Every value
@@ -3078,7 +3078,7 @@ function parseSettingsBundle(text, context) {
     return { ...empty, error: 'A settings bundle must be a JSON object.' };
   }
   if (doc.kind !== undefined && doc.kind !== BUNDLE_KIND) {
-    return { ...empty, error: 'That file is not a Bot Console settings bundle (kind: ' + String(doc.kind) + ').' };
+    return { ...empty, error: 'That file is not a BoyJoiner settings bundle (kind: ' + String(doc.kind) + ').' };
   }
 
   const section = (value) =>
@@ -3657,7 +3657,7 @@ function showTab(name, { remember = true } = {}) {
   const subtitle = $('#pageSubtitle');
   if (title) title.textContent = meta.title;
   if (subtitle) subtitle.textContent = meta.subtitle;
-  document.title = `${meta.title} — Bot Console`;
+  document.title = `${meta.title} — BoyJoiner`;
 
   if (remember) { try { localStorage.setItem(TAB_KEY, tab); } catch { /* ignore */ } }
 

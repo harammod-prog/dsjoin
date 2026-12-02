@@ -1,7 +1,7 @@
 {
-  "name": "discord-bot-console",
-  "productName": "Bot Console",
-  "version": "1.0.1",
+  "name": "boyjoiner",
+  "productName": "BoyJoiner",
+  "version": "1.0.2",
   "description": "Desktop console for the Discord automation bot",
   "main": "electron/main.js",
   "scripts": {
@@ -20,8 +20,8 @@
     "electron-builder": "^25.1.8"
   },
   "build": {
-    "appId": "com.local.botconsole",
-    "productName": "Bot Console",
+    "appId": "com.boyjoiner.app",
+    "productName": "BoyJoiner",
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -73,14 +73,15 @@
           ]
         }
       ],
-      "artifactName": "${productName}-Setup-${version}.${ext}"
+      "artifactName": "${productName}-Setup-${version}.${ext}",
+      "icon": "build/icon.ico"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Bot Console",
+      "shortcutName": "BoyJoiner",
       "deleteAppDataOnUninstall": false
     },
     "mac": {
@@ -108,7 +109,8 @@
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
         "NSAppleEventsUsageDescription": "Needed to launch and control the bundled browser."
-      }
+      },
+      "icon": "build/icon.png"
     },
     "dmg": {
       "artifactName": "${productName}-${version}-${arch}.${ext}"
