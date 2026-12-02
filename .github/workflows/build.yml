@@ -1,15 +1,20 @@
 name: Build desktop app
 
-# Produces three installers from one commit:
-#   Windows x64        .exe (NSIS)
-#   macOS Apple Silicon .dmg + .zip (arm64)
-#   macOS Intel         .dmg + .zip (x64)
+# Produces the two macOS installers from one commit:
+#   macOS Apple Silicon  .dmg + .zip (arm64)
+#   macOS Intel          .dmg + .zip (x64)
 #
-# Why a matrix rather than one machine: neither half of this app can be
-# cross-built. PyInstaller has to run on the platform it targets (it ships a
-# platform bootloader and collects native wheels), and electron-builder cannot
-# sign or notarize a macOS bundle from Windows. Each runner therefore builds
-# only its own platform, end to end.
+# The Windows .exe is built locally instead, by desktop/build/build-python.ps1
+# plus electron-builder --win, and attached to the release by hand. This split
+# is deliberate: macOS is the half that CANNOT be built anywhere else, because
+# PyInstaller ships a platform bootloader and collects native wheels, so it must
+# run on the platform it targets, and electron-builder cannot sign or notarize a
+# macOS bundle from Windows. Windows has no such constraint here — the machine
+# that develops this bot runs Windows.
+#
+# Why a matrix rather than one macOS runner: an Apple Silicon runner cannot
+# produce the Intel build either, for the same PyInstaller reason, so each arch
+# gets its own runner and builds end to end.
 
 on:
   push:
@@ -26,10 +31,15 @@ jobs:
       fail-fast: false        # one platform failing must not hide the others
       matrix:
         include:
-          - label: windows-x64
-            os: windows-latest
-            cft: win64
-            eb: --win --x64
+          # Windows is NOT built here. It is built locally on the Windows box that
+          # develops this bot, where the PowerShell pipeline in
+          # desktop/build/build-python.ps1 already drives PyInstaller and seeds the
+          # runtime data files. CI kept failing on Windows-only plumbing that has no
+          # bearing on the product -- the runner loads a Microsoft.PowerShell.Archive
+          # whose Expand-Archive calls a 3-argument ZipFile.ExtractToDirectory that
+          # does not exist on the .NET Framework its PowerShell 5.1 runs on. macOS
+          # genuinely cannot be built anywhere but a Mac, so that is what this
+          # workflow is for.
           - label: macos-arm64          # macos-latest is Apple Silicon
             os: macos-latest
             cft: mac-arm64

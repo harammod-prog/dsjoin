@@ -89,18 +89,38 @@ async function pickDownload(platform, wantVersion) {
 function extract(zipPath, into) {
   fs.mkdirSync(into, { recursive: true });
   if (process.platform === 'win32') {
-    // Expand-Archive is present on every supported Windows; no extra tooling.
-    //
-    // NO -Force. Windows PowerShell 5.1 runs on .NET Framework, whose
-    // ZipFile.ExtractToDirectory has no 3-argument overwrite overload, so
-    // -Force makes the cmdlet fail with
+    // NOT Expand-Archive. On the GitHub windows-latest runner it fails with
     //   Cannot find an overload for "ExtractToDirectory" and the argument count: "3".
-    // `into` is a directory this function just created, so there is nothing to
-    // overwrite and nothing to force.
-    execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-      `$ErrorActionPreference='Stop'; ` +
-      `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${into}'`],
-      { stdio: 'inherit' });
+    // regardless of -Force: the runner has a newer Microsoft.PowerShell.Archive
+    // module loaded under Windows PowerShell 5.1, and that version calls a
+    // 3-argument ZipFile.ExtractToDirectory overload which exists only on .NET
+    // Core, not the .NET Framework 5.1 runs on. It cannot be fixed by changing
+    // the arguments, and it is invisible on a dev box carrying the older
+    // module — this build passed locally and failed on CI for that reason.
+    //
+    // Call the 2-argument ZipFile overload directly. .NET Framework has it,
+    // and going straight to the API skips the module whose version is the
+    // problem. This is the primary path because it is the one that does not
+    // depend on which tar happens to be first on PATH.
+    try {
+      execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+        `$ErrorActionPreference='Stop'; ` +
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; ` +
+        `[System.IO.Compression.ZipFile]::ExtractToDirectory(` +
+        `'${zipPath}', '${into}')`],
+        { stdio: 'inherit' });
+      return;
+    } catch (err) {
+      console.log(`  (.NET extract failed: ${err.message.split('\n')[0]}; trying tar)`);
+    }
+    // Fallback: bsdtar from System32 reads zips. NOT a bare 'tar' — on a
+    // machine with Git for Windows installed, C:\Program Files\Git\usr\bin\tar
+    // (GNU tar) comes first on PATH and treats a "E:\..." argument as a REMOTE
+    // host, failing with "tar: Cannot connect to E: resolve failed". The
+    // System32 path is addressed explicitly to get bsdtar.
+    const sysTar = path.join(process.env.SystemRoot || 'C:\\Windows',
+                             'System32', 'tar.exe');
+    execFileSync(sysTar, ['-xf', zipPath, '-C', into], { stdio: 'inherit' });
   } else {
     // ditto preserves macOS bundle metadata and the executable bit; unzip does
     // not always keep the former, which can leave the .app unlaunchable.
