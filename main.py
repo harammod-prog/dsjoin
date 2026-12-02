@@ -2771,6 +2771,11 @@ def _untried_case_variant(rejected) -> str:
     return ''
 
 
+# Set once the CloakBrowser binary has been reported missing, so the notice is
+# printed a single time instead of on every browser launch.
+_CLOAK_MISSING_WARNED = False
+
+
 def _chrome_binary_candidates(primary: str) -> list:
     """Browsers to try, in order, when `primary` will not open its debug port.
 
@@ -2878,8 +2883,17 @@ def launch_chrome(config: Config, _binary: str = None, _tried=None) -> subproces
             logger.info(f'🕶️ CloakBrowser enabled (Chromium {getattr(_cloakbrowser, "CHROMIUM_VERSION", "?")}) '
                         f'— stealth Turnstile-passing binary')
         else:
-            logger.warning('⚠️ USE_CLOAKBROWSER=1 but the CloakBrowser binary is unavailable — '
-                           'falling back to stock Chrome')
+            # ONCE PER PROCESS. This sits on the browser-launch path, which runs
+            # for every worker and again on every relaunch, so it logged 132
+            # identical lines in one session — a third of all warnings, burying
+            # the ones that mattered. The condition cannot change while the
+            # process lives: the binary is either installed or it is not.
+            global _CLOAK_MISSING_WARNED
+            if not _CLOAK_MISSING_WARNED:
+                _CLOAK_MISSING_WARNED = True
+                logger.warning('⚠️ USE_CLOAKBROWSER=1 but the CloakBrowser binary is '
+                               'unavailable — falling back to stock Chrome for the '
+                               'rest of this run (said once)')
 
     if not os.path.exists(chrome_path):
         logger.error(f'❌ Chrome not found at: {chrome_path}')
@@ -27047,6 +27061,71 @@ class DiscordBot:
         logger.info('🧹 Dead token discarded (un-injected, cleared from the DB) — the '
                     'login page can render again')
 
+    async def _logged_in_email(self, page: Page) -> str:
+        """The email of whoever is signed in on this page, or '' if unknown.
+
+        Asks Discord itself (/api/v9/users/@me) rather than reading the UI: the
+        sidebar shows a USERNAME, and a username tells you nothing about which
+        row of accounts.json this is. The live mix-up that prompted this had
+        username some-username against email other-account@example.com, while
+        the worker believed it was running worker-account@example.com — two different
+        accounts, both in the fleet.
+
+        '' means "could not tell", never "nobody". Callers must treat it as
+        unverified rather than as a match.
+        """
+        try:
+            if page.is_closed():
+                return ''
+            return await page.evaluate(r'''async () => {
+                try {
+                    const r = await fetch('/api/v9/users/@me');
+                    if (!r.ok) return '';
+                    const j = await r.json();
+                    return (j && j.email) ? j.email : '';
+                } catch (e) { return ''; }
+            }''') or ''
+        except Exception:
+            return ''
+
+    async def _clear_discord_session(self, page: Page) -> bool:
+        """Sign the current account out so another can log in on this profile.
+
+        Discord keeps its token in localStorage, not only in cookies, so
+        clearing cookies alone leaves the client able to re-authenticate itself
+        on the next load. Both are cleared, then the page is sent to /login.
+
+        Returns True when the login form is actually reachable afterwards —
+        reporting success without checking would simply move the failure to the
+        next step, where it would look like a different bug.
+        """
+        try:
+            if page.is_closed():
+                return False
+            try:
+                await page.context.clear_cookies()
+            except Exception:
+                pass
+            try:
+                await page.evaluate(r'''() => {
+                    try { window.localStorage && window.localStorage.clear(); } catch (e) {}
+                    try { window.sessionStorage && window.sessionStorage.clear(); } catch (e) {}
+                }''')
+            except Exception:
+                pass
+            await page.goto('https://discord.com/login',
+                            wait_until='domcontentloaded', timeout=20000)
+            await asyncio.sleep(1.5)
+            url = page.url or ''
+            if 'channels/' in url:
+                # Still signed in: the clear did not take.
+                return False
+            logger.info('🚪 Signed the previous account out of this profile')
+            return True
+        except Exception as e:
+            logger.warning(f'⚠️ Could not clear the Discord session: {str(e)[:80]}')
+            return False
+
     async def _try_resume_session(self, page: Page, account: DiscordAccount) -> bool:
         """Get back in WITHOUT logging in. True when the account is live on screen.
 
@@ -27320,7 +27399,38 @@ class DiscordBot:
                                 f'| url={current_url[:48]} | {_n} chars rendered')
 
                 if 'channels/' in current_url:
-                    logger.info(f'✅ Already logged in! URL: {current_url[:60]}')
+                    # WHOSE session is this? A profile is reused across accounts,
+                    # so the one on screen is very often the PREVIOUS account's.
+                    # This branch used to accept any live session purely because
+                    # the URL said channels/ — and then
+                    #   - reported "<this account> already logged in",
+                    #   - saved the OTHER account's token under this account's
+                    #     row via _save_login_token, corrupting the token store,
+                    #   - and joined servers as the wrong account, so the joins
+                    #     landed on one account while the stats were credited to
+                    #     another.
+                    # Observed live: the dashboard showed worker-account@example.com
+                    # while Discord's own Account Info read other-account@example.com.
+                    who = await self._logged_in_email(page)
+                    if who and who.lower() != (account.email or '').lower():
+                        logger.warning(
+                            f'🔀 The profile is signed in as {who}, but this worker '
+                            f'is running {account.email} — signing out and logging '
+                            f'in properly instead of working as the wrong account')
+                        if await self._clear_discord_session(page):
+                            continue          # back to waiting for the login form
+                        logger.error('❌ Could not clear the other account\'s session')
+                        return 'failed'
+                    if not who:
+                        # /api/v9/users/@me did not answer (offline, rate limited,
+                        # a wall). Unverifiable identity is not the same as a
+                        # confirmed match, so say so rather than implying it was
+                        # checked and passed.
+                        logger.info('✅ Already logged in (identity not confirmable '
+                                    f'right now) — URL: {current_url[:60]}')
+                    else:
+                        logger.info(f'✅ Already logged in as {who} — URL: '
+                                    f'{current_url[:60]}')
                     await self._save_login_token(page, account)
                     return 'already_logged_in'
 
@@ -29456,8 +29566,23 @@ async def run_multi_worker(ips: list, strategy: int, num_workers: int = None) ->
         print(f'  Worker {i+1}: ip={ips[i % ip_count]:24s} port={9222+i} profile={profile}')
     print('=' * 70)
     if shared_ip:
-        logger.warning(f'⚠️ {num_workers} workers but only {ip_count} IP(s) — some workers SHARE an IP '
-                       f'(higher Discord flag risk). Add more IPs in ips.txt for full isolation.')
+        # OWN-IP MODE IS NOT A SHORTAGE OF IPs. Running with --no-proxies sets
+        # ips to a single blank endpoint on purpose, so ip_count is 1 and this
+        # fires every run — telling the operator to "add more IPs in ips.txt"
+        # while ips.txt already held ten of them, which reads as a bug in the
+        # proxy loader rather than as the mode they selected. Say which case
+        # this actually is.
+        _own_ip_mode = ip_count == 1 and not (ips[0] or '').strip()
+        if _own_ip_mode:
+            logger.warning(
+                f'⚠️ {num_workers} workers are all sharing this machine\'s OWN IP '
+                f'(higher Discord flag risk). That is what "use my own IP" means — '
+                f'turn proxies on to give each worker its own exit.')
+        else:
+            logger.warning(
+                f'⚠️ {num_workers} workers but only {ip_count} IP(s) — some workers '
+                f'SHARE an IP (higher Discord flag risk). Add more IPs in ips.txt '
+                f'for full isolation.')
     print()
 
     async def run_worker(idx: int, cfg: Config):
