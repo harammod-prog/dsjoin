@@ -51,7 +51,9 @@
         "from": "../extensions",
         "to": "extensions",
         "filter": [
-          "**/*"
+          "**/*",
+          "!bomba-rejoin/preset.json",
+          "!bomba-rejoin/data/joinmap.json"
         ]
       },
       {
