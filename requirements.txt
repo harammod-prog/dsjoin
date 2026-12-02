@@ -55,3 +55,15 @@ numpy  # resolver-chosen (2.5.5 on py3.13); browser-use pins 2.4.1 only behind
 # Packages inside browser-use's subtree are therefore listed WITHOUT a version:
 # pinning browser-use already makes them deterministic, and letting it choose
 # yields the one consistent resolution.
+
+# --- Undeclared upstream dependency ---
+# hcaptcha-challenger imports `yaml` (its helper modules and the rules file this
+# repo ships at custom_skills/rules.yaml) but does NOT list PyYAML in its own
+# requires_dist - verified against the PyPI metadata for 0.19.0. It therefore
+# works on any machine that happens to have PyYAML and fails on a clean install.
+# The macOS CI log showed exactly that:
+#   WARNING: Failed to collect submodules for 'hcaptcha_challenger' because
+#   importing 'hcaptcha_challenger' raised: ModuleNotFoundError: No module named 'yaml'
+# PyInstaller then bundled none of its submodules, so the frozen app would have
+# crashed on the unguarded `import hcaptcha_challenger` in gmx_handler.py.
+pyyaml==6.0.3

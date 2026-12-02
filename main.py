@@ -18951,6 +18951,307 @@ class DiscordBot:
         await asyncio.sleep(2.5)
         return True
 
+    # ── MULTIPLE-CHOICE IMAGE CAPTCHAS ───────────────────────────────────────
+    # A growing family of gates (Lightchain Guard is the one that caught us) does
+    # NOT want the code typed. It posts the distorted picture and four buttons,
+    # one of which carries the matching code:
+    #
+    #     Which code is in the picture? Pick the matching button.
+    #     [ UMV3M ] [ CMVDH ] [ C36DN ] [ PMVDH ]        picture reads CMVDH
+    #
+    # There is no "Answer" button and no modal, so _solve_image_text_captcha's
+    # type-it-in path found nothing and the generic gate-button clicker pressed
+    # whatever looked pressable. On a gate that allows two wrong answers before a
+    # one-hour timeout, blind clicking is a coin flip that loses the account's
+    # access to the server. That is exactly what happened on Lightchain AI:
+    # two wrong presses, then "You received a timeout in Lightchain AI".
+    #
+    # Picking from four printed strings is a far EASIER task than free OCR, and
+    # the existing vote machinery already supports it: passing `canon` to
+    # _ai_vision_ocr switches it into CONSTRAINED CHOICE mode, where a reading
+    # that is not one of the offered options is discarded rather than voted on,
+    # and two agreeing readings suffice because the answer space is the labels on
+    # screen. The select-menu gate (Taker Protocol's lion) has used that path for
+    # a while; this wires Discord's message-component BUTTONS into the same one.
+    #
+    # The decoys are deliberately near-misses (CMVDH / PMVDH differ by one glyph),
+    # so snapping a noisy reading to "closest option" alone would be reckless.
+    # _snap_to_option therefore demands a UNIQUE nearest option AND a clear margin
+    # over the runner-up before it accepts a non-exact reading.
+
+    # Labels that are furniture, never a code to pick.
+    _CHOICE_FURNITURE = frozenset({
+        'verify', 'verified', 'faq', 'help', 'support', 'answer', 'submit',
+        'continue', 'cancel', 'close', 'dismiss', 'dismiss message', 'okay',
+        'ok', 'got it', 'retry', 'try again', 'new code', 'new captcha',
+        'refresh', 'back', 'next', 'start', 'begin', 'learn more', 'rules',
+        'accept', 'agree', 'i agree', 'join', 'complete', 'solve', 'skip',
+        'enter code', 'click to see message', 'show', 'hide',
+    })
+
+    # A code option: short, no spaces, letters/digits only, and not all-identical.
+    _CHOICE_CODE_RE = re.compile(r'^[A-Za-z0-9]{3,12}$')
+
+    @staticmethod
+    def _edit_distance(a: str, b: str) -> int:
+        """Plain Levenshtein. Small strings, so the simple DP row is fine."""
+        if a == b:
+            return 0
+        if not a:
+            return len(b)
+        if not b:
+            return len(a)
+        prev = list(range(len(b) + 1))
+        for i, ca in enumerate(a, 1):
+            cur = [i]
+            for j, cb in enumerate(b, 1):
+                cur.append(min(prev[j] + 1,          # deletion
+                               cur[j - 1] + 1,       # insertion
+                               prev[j - 1] + (ca != cb)))   # substitution
+            prev = cur
+        return prev[-1]
+
+    @classmethod
+    def _snap_to_option(cls, raw, options):
+        """Map a model reading onto one of the offered option labels, or ''.
+
+        Exact match (ignoring case and separators) always wins. Failing that a
+        near match is accepted ONLY when it is unambiguous: a single closest
+        option, no further than ONE edit away, and strictly closer than every
+        other option. The decoys on these gates are built to be one glyph apart,
+        so "closest wins" without a margin would turn a one-character misread
+        into a confident wrong press — the precise failure this path exists to
+        stop. When the reading is genuinely ambiguous, returning '' discards it
+        and the vote asks another model instead of guessing.
+
+        WHY ONE EDIT AND NOT TWO. Two was the first cut, and a test of the real
+        Lightchain round showed why it is wrong: with the true answer CMVDH
+        eliminated, the reading "CMVOH" landed on the decoy PMVDH at distance 2
+        because the runner-up happened to sit at 3. On a five-character code two
+        edits is 40% of the string — not a misread glyph, a different code. One
+        edit is the honest limit: it covers exactly the case this is for (a
+        single ambiguous character) and refuses the case it cannot judge.
+        """
+        s = re.sub(r'[^A-Za-z0-9]', '', str(raw or ''))
+        if not s:
+            return ''
+        norm = {}
+        for o in options:
+            norm[re.sub(r'[^A-Za-z0-9]', '', str(o))] = o
+        # 1. exact, case-insensitive
+        for k, o in norm.items():
+            if k.lower() == s.lower():
+                return o
+        # 2. unique near match with a margin
+        scored = sorted(((cls._edit_distance(s.lower(), k.lower()), o)
+                         for k, o in norm.items()), key=lambda t: t[0])
+        if not scored:
+            return ''
+        best_d, best_o = scored[0]
+        if best_d > 1:
+            return ''
+        if len(scored) > 1 and scored[1][0] - best_d < 1:
+            return ''          # tie — two options equally close, so no evidence
+        return best_o
+
+    # Find the option buttons that belong to the NEWEST captcha message.
+    _CHOICE_OPTIONS_JS = r"""() => {
+        const img = document.querySelector('img[data-captcha-img="1"]');
+        // Walk up from the tagged captcha image to the message that contains it,
+        // so buttons from an OLDER captcha further up the channel cannot be
+        // collected. Every failed attempt leaves its own dead message on screen
+        // with its own now-useless buttons; clicking one of those does nothing
+        // and silently wastes the round.
+        let host = null;
+        if (img) {
+            host = img.closest('li[id^="chat-messages"]')
+                || img.closest('[class*="messageListItem"]')
+                || img.closest('[class*="message"]');
+        }
+        const scope = host
+            || document.querySelector('[data-list-id="chat-messages"]')
+            || document.body;
+        const out = [];
+        for (const b of scope.querySelectorAll('button, [role="button"]')) {
+            if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+            const r = b.getBoundingClientRect();
+            if (r.width < 8 || r.height < 8) continue;
+            const cs = getComputedStyle(b);
+            if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+            if (parseFloat(cs.opacity || '1') < 0.05) continue;
+            const label = (b.textContent || '').trim();
+            if (!label) continue;
+            out.push({ label: label,
+                       x: r.left + r.width / 2,
+                       y: r.top + r.height / 2,
+                       top: r.top });
+        }
+        return { scoped: !!host, buttons: out };
+    }"""
+
+    async def _choice_captcha_options(self, page, server_name: str):
+        """The code-like option buttons on the newest captcha message, or []."""
+        try:
+            got = await page.evaluate(self._CHOICE_OPTIONS_JS)
+        except Exception:
+            return []
+        if not got:
+            return []
+        opts = []
+        for b in (got.get('buttons') or []):
+            label = (b.get('label') or '').strip()
+            if label.lower() in self._CHOICE_FURNITURE:
+                continue
+            if not self._CHOICE_CODE_RE.match(label):
+                continue
+            # A run of one repeated character is a separator, not a code.
+            if len(set(label.lower())) < 2:
+                continue
+            opts.append({'label': label, 'x': b['x'], 'y': b['y']})
+        # Two identical labels cannot both be the answer; a single option is not
+        # a choice. Either way this is not the gate we are looking at.
+        seen = set()
+        uniq = []
+        for o in opts:
+            if o['label'] in seen:
+                continue
+            seen.add(o['label'])
+            uniq.append(o)
+        if len(uniq) < 2:
+            return []
+        if not got.get('scoped'):
+            logger.info(f'🧠 [Choice] {server_name}: option buttons found without a '
+                        f'message container to scope them to — using them anyway, '
+                        f'but an older captcha could be contributing buttons')
+        return uniq
+
+    @staticmethod
+    def _build_choice_captcha_prompt(bot_instructions: str, options, rejected=None) -> str:
+        """Prompt for 'which of these printed codes is in the picture?'.
+
+        Deliberately different from _build_captcha_prompt: this is a MATCHING task,
+        not a transcription task. Saying so matters — asked to transcribe, the model
+        returns its best guess at the glyphs and a one-character slip lands on a
+        decoy built to be one character away. Asked to compare against four printed
+        candidates, it can use the candidates to resolve the ambiguous glyph, which
+        is the whole advantage of this gate type.
+        """
+        labels = [str(o['label']) if isinstance(o, dict) else str(o) for o in options]
+        p = ('You are looking at a Discord verification challenge. The picture shows '
+             'a short code in distorted, decorated lettering. Below it the bot has '
+             'printed several candidate codes as buttons, and EXACTLY ONE of them is '
+             'the code in the picture. Your job is to say which one.\n\n')
+        p += 'The candidate codes are:\n'
+        for lbl in labels:
+            p += f'  - {lbl}\n'
+        p += ('\nThese candidates are chosen to look alike: they usually differ from '
+              'the right answer by only one or two characters, often at a position '
+              'where the lettering is hardest to read. So do NOT simply transcribe '
+              'the picture and hope it matches. Instead:\n'
+              '  1. Read the picture character by character, left to right, noting '
+              'which positions you are confident about and which are ambiguous.\n'
+              '  2. Compare each candidate against the picture position by position, '
+              'counting how many characters match.\n'
+              '  3. Choose the candidate that agrees with the characters you are '
+              'CONFIDENT about. Let a candidate resolve an ambiguous glyph only when '
+              'the confident characters already single it out.\n'
+              '  4. The number of characters is itself evidence: a candidate of the '
+              'wrong length is wrong even if most of its letters appear.\n\n')
+        if bot_instructions:
+            p += ("The bot's own words beside the image:\n"
+                  '--- BEGIN ---\n'
+                  f'{bot_instructions[:500]}\n'
+                  '--- END ---\n\n')
+        if rejected:
+            p += ('These candidates were ALREADY PRESSED and the gate said they were '
+                  'WRONG:\n'
+                  + '\n'.join(f'  - "{r}"' for r in list(rejected)[-4:])
+                  + '\nThey are eliminated. Choose from the remaining candidates '
+                    'only.\n\n')
+        p += ('Watch the glyphs that are easy to confuse in decorated lettering: '
+              '0/O/Q, 1/l/I, 5/S, 2/Z, 8/B, 6/G, 3/E, M/N/W, U/V, C/G, D/O, P/R.\n\n'
+              'Report:\n'
+              '  challenge  — what the picture shows, in a few words\n'
+              '  rule       — which characters you were confident about, and how '
+              'they picked out your answer\n'
+              '  answer     — EXACTLY one of the candidate codes listed above, '
+              'copied character for character, and nothing else\n'
+              '  confidence — 0 to 1\n\n'
+              '`answer` MUST be one of the listed candidates. Do not invent a code, '
+              'do not correct a candidate\'s spelling, and do not answer with what '
+              'you think the picture says if it is not among them — if none seems to '
+              'fit, pick the closest candidate rather than inventing one.')
+        return p
+
+    async def _solve_choice_captcha(self, page, server_name: str, image_bytes: bytes,
+                                    instructions: str, options, rejected=None,
+                                    attempt: int = 0, max_attempts: int = 0) -> bool:
+        """Answer an image captcha by pressing the matching option button."""
+        labels = [o['label'] for o in options]
+        # Options the gate has already refused cannot be the answer. On a gate
+        # that reissues a fresh picture with fresh candidates this usually
+        # removes nothing, but when the SAME candidates come back it is free
+        # information and it is the difference between two tries and one.
+        rej = {str(r).strip() for r in (rejected or []) if str(r).strip()}
+        live = [o for o in options if o['label'] not in rej]
+        if not live:
+            logger.warning(f'🧠 [Choice] {server_name}: every option on screen has '
+                           f'already been refused — not guessing again')
+            return False
+        logger.info(f'🧠 [Choice] {server_name}: multiple-choice captcha — '
+                    f'{len(labels)} option(s): {", ".join(labels)}'
+                    + (f' (eliminated: {", ".join(sorted(rej & set(labels)))})'
+                       if rej & set(labels) else ''))
+
+        # PURE DEDUCTION. With one candidate left there is nothing to read: the
+        # remaining option is the answer by elimination. Spending a model call
+        # here would be pointless, and a model that misreads could talk us out
+        # of the only possible answer.
+        if len(live) == 1:
+            choice = live[0]
+            logger.info(f'🧠 [Choice] {server_name}: only "{choice["label"]}" is left '
+                        f'after elimination — pressing it without a read')
+        else:
+            live_labels = [o['label'] for o in live]
+            _canon = lambda raw: self._snap_to_option(raw, live_labels)
+            prompt = self._build_choice_captcha_prompt(instructions, live, rejected)
+            picked = await self._ai_vision_ocr(
+                image_bytes, prompt, canon=_canon, rejected=rejected,
+                attempt=attempt, max_attempts=max_attempts)
+            if not picked:
+                if getattr(self, '_last_ocr_quota_wall', False):
+                    logger.warning(
+                        f'🧠 [Choice] {server_name}: could not settle on an option — '
+                        f'model quota exhausted '
+                        f'({getattr(self, "_last_ocr_quota_reason", "429")}). '
+                        f'NOT pressing a button: a wrong press costs a try.')
+                else:
+                    logger.warning(
+                        f'🧠 [Choice] {server_name}: readings did not agree on any '
+                        f'option — not pressing anything rather than guessing')
+                return False
+            choice = next((o for o in live if o['label'] == picked), None)
+            if choice is None:
+                logger.warning(f'🧠 [Choice] {server_name}: vote returned "{picked}" '
+                               f'which is not on screen — not pressing anything')
+                return False
+            logger.info(f'🧠 [Choice] {server_name}: picking "{choice["label"]}"')
+
+        # Re-locate by LABEL at press time. The coordinates were measured before
+        # the model call, and several seconds of channel traffic can scroll them
+        # off target; pressing stale coordinates is how a correct answer still
+        # misses its button.
+        self._last_captcha_answer = choice['label']
+        fresh = await self._choice_captcha_options(page, server_name)
+        target = next((o for o in fresh if o['label'] == choice['label']), None)
+        if target is None:
+            logger.warning(f'🧠 [Choice] {server_name}: "{choice["label"]}" is no '
+                           f'longer on screen — the gate reissued the captcha')
+            return False
+        await _human_click_xy(page, target['x'], target['y'])
+        await asyncio.sleep(2.5)
+        return True
+
     async def _solve_image_text_captcha(self, page: Page, server_name: str,
                                         rejected=None, attempt: int = 0,
                                         max_attempts: int = 0) -> bool:
@@ -19051,6 +19352,17 @@ class DiscordBot:
         # `attempt`/`max_attempts` are the caller's Wick attempt counter, threaded down
         # so the vote can tell whether it still has the margin to risk a sub-threshold
         # reading on a quota wall (see _ocr_vote_decision).
+        # MULTIPLE CHOICE FIRST. If the gate printed candidate codes as buttons,
+        # this is a matching task, not a transcription task — and the type-it-in
+        # path below cannot answer it at all (there is no Answer button and no
+        # modal). Checked here, after the picture has been captured, so the same
+        # screenshot serves both paths.
+        _choice_opts = await self._choice_captcha_options(page, server_name)
+        if _choice_opts:
+            return await self._solve_choice_captcha(
+                page, server_name, screenshot, _rules, _choice_opts,
+                rejected=rejected, attempt=attempt, max_attempts=max_attempts)
+
         # CASE RETRY FIRST. Before paying for another OCR vote, try the
         # characters we already have in a case that has not been submitted yet.
         # It is free, needs no model call, and on a gate that rejected purely on

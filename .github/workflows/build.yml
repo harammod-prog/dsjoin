@@ -121,16 +121,50 @@ jobs:
 
       - name: Package
         working-directory: desktop
+        shell: bash
         env:
-          # Unsigned unless signing secrets are configured. electron-builder
-          # skips signing when these are absent rather than failing the build.
-          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.MAC_CERT_P12 != '' }}
-          CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
-          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx electron-builder ${{ matrix.eb }} --publish never
+          # Passed through under NEUTRAL names on purpose. Naming them
+          # CSC_LINK / CSC_KEY_PASSWORD here defines those variables even when
+          # the secret does not exist, and electron-builder treats a DEFINED
+          # CSC_LINK as "a certificate file lives at this path". With the
+          # secret unset the path was the empty string, which resolved to the
+          # working directory, and every macOS build died with
+          #   X /Users/runner/work/dsjoin/dsjoin/desktop not a file
+          # CSC_IDENTITY_AUTO_DISCOVERY=false does NOT prevent this: the two
+          # are checked independently.
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_ID_IN: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD_IN: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID_IN: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # Only export the signing variables when a certificate was actually
+          # supplied. Unsigned is a supported outcome here: macOS users get
+          # Gatekeeper's "unidentified developer" prompt and open it from the
+          # context menu once. A build that FAILS, by contrast, ships nothing.
+          if [ -n "$MAC_CERT_P12" ]; then
+            echo "signing: certificate supplied"
+            export CSC_LINK="$MAC_CERT_P12"
+            export CSC_KEY_PASSWORD="$MAC_CERT_PASSWORD"
+            export CSC_IDENTITY_AUTO_DISCOVERY=true
+            # if-blocks, not `[ ... ] && export`. The step runs under `bash -e`,
+            # where a `&&` whose test fails is itself a FAILING command and would
+            # kill the build -- the same shape of bug as the CSC_LINK one above.
+            if [ -n "$APPLE_ID_IN" ]; then
+              export APPLE_ID="$APPLE_ID_IN"
+            fi
+            if [ -n "$APPLE_APP_PASSWORD_IN" ]; then
+              export APPLE_APP_SPECIFIC_PASSWORD="$APPLE_APP_PASSWORD_IN"
+            fi
+            if [ -n "$APPLE_TEAM_ID_IN" ]; then
+              export APPLE_TEAM_ID="$APPLE_TEAM_ID_IN"
+            fi
+          else
+            echo "signing: no certificate configured - building UNSIGNED"
+            unset CSC_LINK CSC_KEY_PASSWORD
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          npx electron-builder ${{ matrix.eb }} --publish never
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
