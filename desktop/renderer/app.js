@@ -2965,6 +2965,30 @@ const PROXY_CRED_KEYS = CRED_FIELDS.filter((f) => f.group === 'proxy').map((f) =
 /** Keys GET /api/config returns that are never part of a settings bundle. */
 const BUNDLE_SKIP_CONFIG = new Set(['credentials']);
 
+/**
+ * Config keys that are RUN STATE, not settings, and must never be exported.
+ *
+ * GET /api/config returns the whole config table, which the bot also uses as its
+ * own key/value store. An export built from it carried, for example:
+ *
+ *   "migration:unpostable_verdicts_v1": 66
+ *   "migration:postable_rows_settled_v1": 111
+ *   "handover:account1@example.com": "added"
+ *
+ * Neither belongs in a file meant to be handed to someone else. The migration
+ * markers record that a one-time database migration already ran HERE; carrying
+ * them to another install describes a database that machine does not have. The
+ * handover keys are worse: the key itself is a real account's email address, so
+ * every export quietly published part of the fleet.
+ *
+ * Import already refused these (it only applies keys that exist as form
+ * controls), so nothing was ever wrongly applied — this is about what the file
+ * discloses, and about not relying on the importer to stay strict.
+ */
+const BUNDLE_STATE_PREFIXES = ['migration:', 'handover:'];
+const isRunState = (key) =>
+  BUNDLE_STATE_PREFIXES.some((p) => String(key).startsWith(p));
+
 const isSimple = (value) =>
   value === null || ['string', 'number', 'boolean'].includes(typeof value);
 
@@ -2996,6 +3020,7 @@ function buildSettingsBundle(input) {
   }
   for (const [key, value] of Object.entries(config)) {
     if (BUNDLE_SKIP_CONFIG.has(key)) continue;
+    if (isRunState(key)) continue;                  // migration:* / handover:* — see above
     if (Object.prototype.hasOwnProperty.call(cfg, key)) continue;
     if (!isSimple(value)) continue;                 // nested structures are not settings
     cfg[key] = value;
@@ -3004,12 +3029,17 @@ function buildSettingsBundle(input) {
 
   const creds = {};
   for (const field of credFields) {
-    const secret = field.secret !== false;
     const known = Object.prototype.hasOwnProperty.call(credValues, field.key);
-    // A non-secret env setting (the proxy login) is exported for real whatever
-    // the checkbox says; a secret only when the operator opted in AND the value
-    // was actually readable.
-    creds[field.key] = (known && (includeSecrets || !secret))
+    // EVERY credential value is withheld unless the operator opted in, the
+    // proxy login included. `secret: false` on that field means "show it
+    // unmasked in the form", which is a reasonable choice for a username and a
+    // bad one for a file that is meant to be shared: an export stating
+    // "includes_secrets": false still contained
+    //   "CAPTCHA_PROXY_LOGIN": "<the real login>"
+    // beside ten "__omitted__" placeholders, so the file contradicted its own
+    // header. A proxy username is half of a working credential and identifies
+    // the operator's proxy subscription on its own.
+    creds[field.key] = (known && includeSecrets)
       ? String(credValues[field.key] === null || credValues[field.key] === undefined ? '' : credValues[field.key])
       : OMITTED;
   }
@@ -3163,15 +3193,16 @@ function initSettingsBackup() {
       const config = await api.get('config');
       state.config = config || {};
 
-      /* Reveal only what this export is allowed to write: every credential
-         when the operator opted in, otherwise just the ones declared
-         non-secret. GET /api/config never returns a value, so each one needs
-         its own POST /api/config/reveal. */
+      /* Reveal only what this export is allowed to write: nothing at all unless
+         the operator opted in. Previously the fields declared non-secret (the
+         proxy login) were revealed and written whatever the checkbox said,
+         which is how an export marked "includes_secrets": false shipped a real
+         proxy username. GET /api/config never returns a value, so each one
+         needs its own POST /api/config/reveal. */
       const credValues = {};
       const unreadable = [];
       for (const field of CRED_FIELDS) {
-        const secret = field.secret !== false;
-        if (secret && !includeSecrets) continue;
+        if (!includeSecrets) continue;
         const st = credState.get(field.key);
         if (st && !st.status.set) { credValues[field.key] = ''; continue; }
         try {
