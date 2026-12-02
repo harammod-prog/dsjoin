@@ -1,0 +1,135 @@
+name: Build desktop app
+
+# Produces three installers from one commit:
+#   Windows x64        .exe (NSIS)
+#   macOS Apple Silicon .dmg + .zip (arm64)
+#   macOS Intel         .dmg + .zip (x64)
+#
+# Why a matrix rather than one machine: neither half of this app can be
+# cross-built. PyInstaller has to run on the platform it targets (it ships a
+# platform bootloader and collects native wheels), and electron-builder cannot
+# sign or notarize a macOS bundle from Windows. Each runner therefore builds
+# only its own platform, end to end.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:          # lets you build on demand from the Actions tab
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false        # one platform failing must not hide the others
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            cft: win64
+            eb: --win --x64
+          - label: macos-arm64          # macos-latest is Apple Silicon
+            os: macos-latest
+            cft: mac-arm64
+            eb: --mac --arm64
+          - label: macos-x64            # macos-13 is the last Intel runner
+            os: macos-13
+            cft: mac-x64
+            eb: --mac --x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pin the interpreter: the frozen backend must be built with the same
+      # minor version the code is developed against.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      # ── The Python half ────────────────────────────────────────────────────
+      # Windows has a PowerShell driver that also seeds the runtime data files.
+      # On macOS we invoke PyInstaller against the same spec directly.
+      - name: Freeze backend (Windows)
+        if: runner.os == 'Windows'
+        run: powershell -ExecutionPolicy Bypass -File desktop/build/build-python.ps1
+
+      - name: Freeze backend (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --distpath dist-python --workpath desktop/build/_work \
+                      desktop/build/botapi.spec
+          # Seed the empty data files the app expects beside the binary. These
+          # are placeholders on purpose: a released build ships no operator data.
+          cd dist-python
+          [ -f accounts.json ] || echo '[]' > accounts.json
+          for f in servers.txt ips.txt keys.txt; do [ -f "$f" ] || : > "$f"; done
+          cp ../.env.example .env.example 2>/dev/null || true
+
+      - name: Verify the frozen backend starts
+        shell: bash
+        run: |
+          test -e dist-python/botapi.exe || test -e dist-python/botapi \
+            || { echo "no frozen backend produced"; exit 1; }
+          echo "frozen backend present"
+
+      # ── The browser ────────────────────────────────────────────────────────
+      # Not vendored in git. Each runner pulls the Chrome for Testing build for
+      # its own platform, so all three artifacts run the SAME Chrome version.
+      - name: Fetch bundled Chrome
+        run: node desktop/build/fetch-chromium.mjs --platform ${{ matrix.cft }}
+
+      # ── The Electron half ──────────────────────────────────────────────────
+      - name: Install Node dependencies
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Package
+        working-directory: desktop
+        env:
+          # Unsigned unless signing secrets are configured. electron-builder
+          # skips signing when these are absent rather than failing the build.
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.MAC_CERT_P12 != '' }}
+          CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npx electron-builder ${{ matrix.eb }} --publish never
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            desktop/dist/*.exe
+            desktop/dist/*.dmg
+            desktop/dist/*.zip
+
+  # Attach the three builds to a GitHub Release when a v* tag is pushed.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true

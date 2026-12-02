@@ -2311,40 +2311,70 @@ def is_chrome_running() -> bool:
 
 def close_existing_chrome(pid: int = None) -> bool:
     """Close Chrome — by PID (+ its children) if given, otherwise all chrome.exe processes."""
-    # Ask first, force second. /F is an immediate hard kill: Chrome never flushes its
-    # Local Storage leveldb, so the Discord session token we are trying to KEEP across
-    # restarts can be lost on the way out — the profile survives but the login does not.
-    # A plain taskkill sends WM_CLOSE, which lets Chrome shut down cleanly; anything
-    # still alive after the grace period is then killed as before.
-    try:
-        if pid:
-            logger.info(f'🔄 Closing Chrome process PID {pid} (graceful first)...')
-            subprocess.run(['taskkill', '/T', '/PID', str(pid)],
-                           capture_output=True, text=True)
-        else:
-            logger.info('🔄 Closing existing Chrome instances (graceful first)...')
-            subprocess.run(['taskkill', '/IM', 'chrome.exe'],
-                           capture_output=True, text=True)
-        time.sleep(2.5)          # let the leveldb flush land
+    # Ask first, force second. A hard kill is an immediate SIGKILL / taskkill /F:
+    # Chrome never flushes its Local Storage leveldb, so the Discord session token
+    # we are trying to KEEP across restarts can be lost on the way out — the
+    # profile survives but the login does not. So we ask politely, wait for the
+    # flush, then force whatever is still alive.
+    #
+    # PLATFORM-AWARE. taskkill/tasklist exist only on Windows; on macOS the same
+    # two steps are SIGTERM then SIGKILL, addressed either by pid or by process
+    # name. Without this the whole shutdown path raised FileNotFoundError on a
+    # Mac, which the except below would swallow into a silent "return False" —
+    # leaving orphaned Chrome processes holding the profile lock so the next
+    # launch could not reuse it.
+    _WIN = (os.name == 'nt')
+    _CHROME_NAMES = ('Google Chrome for Testing', 'Google Chrome', 'Chromium')
 
-        _alive = subprocess.run(
-            ['tasklist', '/FI', (f'PID eq {pid}' if pid else 'IMAGENAME eq chrome.exe')],
-            capture_output=True, text=True)
-        if 'chrome.exe' in (_alive.stdout or ''):
-            logger.info('🔄 Chrome still running — forcing it down')
+    def _signal(force: bool) -> None:
+        if _WIN:
+            flag = ['/F'] if force else []
             if pid:
-                subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)],
+                subprocess.run(['taskkill', *flag, '/T', '/PID', str(pid)],
                                capture_output=True, text=True)
             else:
-                subprocess.run(['taskkill', '/F', '/IM', 'chrome.exe'],
+                subprocess.run(['taskkill', *flag, '/IM', 'chrome.exe'],
                                capture_output=True, text=True)
+            return
+        sig = '-9' if force else '-15'
+        if pid:
+            subprocess.run(['kill', sig, str(pid)], capture_output=True, text=True)
+        else:
+            # -f matches the full command line, which is how the bundled
+            # "Google Chrome for Testing" binary has to be addressed.
+            for name in _CHROME_NAMES:
+                subprocess.run(['pkill', sig, '-f', name],
+                               capture_output=True, text=True)
+
+    def _still_alive() -> bool:
+        if _WIN:
+            out = subprocess.run(
+                ['tasklist', '/FI', (f'PID eq {pid}' if pid else 'IMAGENAME eq chrome.exe')],
+                capture_output=True, text=True)
+            return 'chrome.exe' in (out.stdout or '')
+        if pid:
+            return subprocess.run(['kill', '-0', str(pid)],
+                                  capture_output=True, text=True).returncode == 0
+        for name in _CHROME_NAMES:
+            if subprocess.run(['pgrep', '-f', name],
+                              capture_output=True, text=True).returncode == 0:
+                return True
+        return False
+
+    try:
+        logger.info(f'🔄 Closing Chrome {f"PID {pid}" if pid else "instances"} (graceful first)...')
+        _signal(force=False)
+        time.sleep(2.5)          # let the leveldb flush land
+
+        if _still_alive():
+            logger.info('🔄 Chrome still running — forcing it down')
+            _signal(force=True)
             time.sleep(1.5)
         return True
     except Exception:
         # Never let shutdown politeness block the run.
         try:
-            subprocess.run(['taskkill', '/F', '/IM', 'chrome.exe'],
-                           capture_output=True, text=True)
+            _signal(force=True)
         except Exception:
             pass
         return False
