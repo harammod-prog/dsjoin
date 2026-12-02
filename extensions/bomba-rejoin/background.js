@@ -1481,19 +1481,52 @@ async function runNext() {
   try {
     const result = await joinOneServer(item.invite_code);
     if (result.ok) {
-      // Queue backpressure — two-tab mode only. If verifier is falling behind
-      // (queue >= 15), hold the adder until queue drops below 8, polling 10s.
-      // Single-tab 'both' mode is already sequential.
+      // Queue backpressure — two-tab mode only. If the verifier is falling
+      // behind (queue >= 15), hold the adder until the queue drops below 8,
+      // polling every 10s. Single-tab 'both' mode is already sequential.
+      //
+      // THE HOLD IS BOUNDED, and must stay bounded. It used to loop until the
+      // queue drained, with no time limit, which assumed the verifier is always
+      // making progress. It is not: when every unverified server has been tried
+      // recently the bot sits out a 30-MINUTE retry cooldown, during which the
+      // queue cannot shrink by even one entry. The adder then waited for a
+      // drain that could not happen, and the account simply stopped joining —
+      // observed live as two workers reading "5 of 15 unverified servers were
+      // tried recently — waiting out the 30-minute retry cooldown" while both
+      // accounts sat far below the ~100-guild cap with hundreds of invites left
+      // to try.
+      //
+      // Backpressure is still worth having when the verifier IS draining: the
+      // loop below breaks the moment the queue falls under 8. But once the hold
+      // has achieved nothing for HOLD_MAX_MS, waiting longer is pure idle time,
+      // so joining continues and the backlog is left for the verifier to work
+      // through. Joining remains capped by _joinPaused, which the bot sets at
+      // the real guild cap, so resuming here cannot overshoot it.
       if (JOB && JOB.role === 'adder') {
         try {
+          const HOLD_MAX_MS = 120000;          // 2 minutes
           const s0 = await chrome.storage.local.get(['_verifyQueue']);
           const q0 = Array.isArray(s0._verifyQueue) ? s0._verifyQueue.length : 0;
           if (q0 >= 15) {
+            const heldFrom = Date.now();
             while (JOB && !JOB.stopped) {
               const s = await chrome.storage.local.get(['_verifyQueue']);
               const qlen = Array.isArray(s._verifyQueue) ? s._verifyQueue.length : 0;
-              if (JOB.discordTabId) banner({ tabId: JOB.discordTabId }, 'verifier catching up — queue=' + qlen).catch(() => {});
               if (qlen < 8) break;
+              const waited = Date.now() - heldFrom;
+              if (waited >= HOLD_MAX_MS) {
+                if (JOB.discordTabId) {
+                  banner({ tabId: JOB.discordTabId },
+                         'verifier still behind (queue=' + qlen + ') — joining anyway')
+                    .catch(() => {});
+                }
+                break;
+              }
+              if (JOB.discordTabId) {
+                banner({ tabId: JOB.discordTabId },
+                       'verifier catching up — queue=' + qlen)
+                  .catch(() => {});
+              }
               await sleep(10000);
             }
           }
