@@ -1386,7 +1386,55 @@ def _write_env_keys(updates: dict) -> dict:
         # Locked / read-only / AV-held file → a clear 400-level message, not a 500 trace.
         raise ApiError(503, f'could not write .env ({e.strerror or e}) — '
                              'close anything holding the file and retry')
+
+    # MAKE THE NEW VALUES LIVE IN THIS PROCESS, not just on disk.
+    #
+    # api_store imports main.py, whose module-level load_dotenv() runs ONCE, at
+    # import time, so os.environ keeps whatever .env said when the API started.
+    # start_bot() then hands this process's environment to the bot through
+    # subprocess.Popen, and the child's own load_dotenv() does NOT overwrite a
+    # variable that already exists — override defaults to False, and an empty
+    # string counts as existing.
+    #
+    # So a key saved in Settings was written to .env correctly, ignored by this
+    # process, inherited by the bot as the old empty string, and then left alone
+    # by dotenv. The bot logged
+    #   NOPECHA_API_KEY empty in .env — extension will not solve
+    # while the file plainly contained a 46-character key. Updating os.environ
+    # here closes that gap for every credential, not just this one.
+    for _k, _v in effective.items():
+        os.environ[_k] = _v
+    for _a in stale_aliases:
+        os.environ.pop(_a, None)
+
     return sorted(set(effective) | stale_aliases)
+
+
+def _env_for_bot() -> dict:
+    """This process's environment, with .env's CURRENT credentials layered on.
+
+    The bot inherits our environment, and its own load_dotenv() will not
+    overwrite a variable that already exists, so any credential that changed on
+    disk after this process started could never reach it. Re-reading the file at
+    spawn time means the bot sees what .env says NOW — whether it was changed
+    through Settings or edited by hand while the app was open.
+
+    ONLY the ENV_KEYS/ENV_SETTINGS allowlist is layered, never the whole file.
+    .env may also carry PROGRESS_API_PORT, PROGRESS_API_HOST or CHROME_PATH, and
+    those are settled deliberately by the launcher for this run — letting the
+    file win over them would hand the bot a different port from the one the
+    desktop app is talking to.
+    """
+    env = dict(os.environ)
+    try:
+        with open(ENV_FILE, 'r', encoding='utf-8', errors='replace') as f:
+            on_disk = _parse_env_text(f.read())
+    except OSError:
+        return env
+    for key in ENV_WRITABLE:
+        if key in on_disk:
+            env[key] = on_disk[key]
+    return env
 
 
 def get_env_status() -> dict:
@@ -1776,7 +1824,7 @@ async def start_bot(num_workers: Optional[int] = None, strategy: Optional[int] =
         cmd += ['--strategy', str(strategy), '--num-workers', str(workers)]
         if use_own_ip:
             cmd.append('--no-proxies')
-        proc = subprocess.Popen(cmd, cwd=BASE_DIR)
+        proc = subprocess.Popen(cmd, cwd=BASE_DIR, env=_env_for_bot())
         _bot_proc = proc
         _db.set_control(running=1, paused=0, pid=proc.pid,
                          started_at=datetime.now(timezone.utc).isoformat(), num_workers=workers)
