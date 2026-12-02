@@ -1,0 +1,82 @@
+{
+  "name": "discord-bot-console",
+  "productName": "Bot Console",
+  "version": "1.0.0",
+  "description": "Desktop console for the Discord automation bot",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev --devtools",
+    "dist": "electron-builder --win --x64",
+    "pack": "electron-builder --dir"
+  },
+  "author": "",
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.local.botconsole",
+    "productName": "Bot Console",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist-python",
+        "to": "python",
+        "filter": [
+          "**/*",
+          "!api_key.txt",
+          "!.env",
+          "!.env.local",
+          "!*.bak",
+          "!bot.log",
+          "!discord_bot.db",
+          "!join_progress.json",
+          "!activekey.json"
+        ]
+      },
+      {
+        "from": "../extensions",
+        "to": "extensions",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "resources/chromium",
+        "to": "chromium",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Bot Console",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

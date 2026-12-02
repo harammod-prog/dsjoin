@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BOMBA · Command Center</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700;800&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="popup.css" />
+    <style>
+      html, body { width: auto; max-width: none; margin: 0; padding: 0; }
+      body {
+        background:
+          radial-gradient(circle at 10% -10%, rgba(16,185,129,0.14), transparent 50%),
+          radial-gradient(circle at 90% 110%, rgba(239,68,68,0.08), transparent 55%),
+          radial-gradient(circle at 50% 50%, rgba(34,211,238,0.04), transparent 60%),
+          #0b0f18;
+        min-height: 100vh; color: #e5e7eb;
+      }
+      .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 32px 56px; }
+      .screen { max-width: none; width: 100%; }
+      .cockpit { display: grid; grid-template-columns: 220px 1fr; gap: 28px; align-items: center; }
+      .army-visual { margin: 0 !important; height: 200px !important; }
+      #armyAvatar { height: 180px !important; }
+      .vitals { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 8px; }
+      .vital { padding: 18px 10px !important; }
+      .vital .vv { font-size: 36px !important; }
+      .vital .vl { font-size: 11px !important; letter-spacing: 0.18em !important; }
+      .panel-b { max-height: none !important; }
+      #pickerList { max-height: 60vh !important; }
+      #runList { max-height: 60vh; }
+      /* RUN_TAB_FILTER_V4 (2026-11-23): popup.html sets #run .run-row { display: grid } with
+         higher specificity than the default [hidden]{display:none} rule, so the timeline tab
+         filter never actually hid rows. Belt and suspenders. */
+      #run .run-row[hidden], #runList li[hidden] { display: none !important; }
+      .target-line, #targetLine { font-size: 13px; padding: 12px 16px; }
+      .btn.big { font-size: 15px; padding: 16px 22px; }
+      @media (min-width: 900px) {
+        .wrap { height: 100vh; padding-bottom: 20px; box-sizing: border-box; overflow: hidden; }
+        #queue {
+          display: grid;
+          grid-template-columns: 340px 1fr;
+          grid-template-rows: auto 1fr auto;
+          column-gap: 28px; row-gap: 12px;
+          height: calc(100vh - 60px);
+        }
+        .cmdbar { grid-column: 1 / -1; grid-row: 1; }
+        /* Left column: cockpit lives in one block spanning all content rows. */
+        .cockpit { grid-column: 1; grid-row: 2 / 4; display: block; align-self: start; overflow: visible; }
+        .army-visual { margin: 0 auto 14px !important; height: 160px !important; }
+        #armyAvatar { height: 140px !important; }
+        .vital .vv { font-size: 28px !important; }
+        /* Right column, row 2 = everything that scrolls together. */
+        .right-col { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+        .right-col > #pickerPanel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+        .right-col > #pickerPanel .panel-b { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+        .right-col > #pickerPanel #pickerList { flex: 1 1 auto; min-height: 0; max-height: none !important; overflow-y: auto; }
+        /* Start button always visible at the bottom of the right column. */
+        #startBtn { grid-column: 2; grid-row: 3; align-self: end; margin: 0; }
+        #queueNote { grid-column: 2; grid-row: 3; align-self: end; margin: 0; font-size: 11px; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <section id="login" class="screen screen-login">
+        <div class="hero-logo"><span style="font-size:48px">💣</span></div>
+        <h1 class="hero-title">BOMBA</h1>
+        <div class="hero-sub">REJOIN · V2</div>
+        <div class="hero-status"><span class="dot red"></span>ACCESS REQUIRED</div>
+        <div class="field">
+          <label for="code">▸ ACCESS CODE</label>
+          <input id="code" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="12" placeholder="—————" />
+        </div>
+        <button id="go" class="btn primary big">AUTHENTICATE</button>
+        <p class="err" id="loginErr"></p>
+        <div class="footer-chip">BOMBA // v2 OPS CONSOLE // SECURE</div>
+      </section>
+
+      <section id="queue" class="screen" hidden>
+        <div class="cmdbar">
+          <div class="brand">
+            <div class="logo"><span style="font-size:22px">💣</span></div>
+            <div style="min-width:0"><h1>BOMBA</h1><div class="sub">COMMAND CENTER</div></div>
+          </div>
+          <div class="spacer"></div>
+          <div class="enginepill"><span class="dot live"></span>LIVE</div>
+          <button id="signout" class="hchip" title="Logout">⏻</button>
+        </div>
+
+        <div class="cockpit">
+          <div class="army-visual" style="position: relative; display: flex; align-items: center; justify-content: center; margin-bottom: 10px; height: 148px;">
+            <img id="armyAvatar" alt="" src="../icons/ranks/recruit.png" style="height: 130px; width: auto; object-fit: contain; filter: drop-shadow(0 6px 18px rgba(16,185,129,0.35));" />
+            <div style="position: absolute; top: 2px; right: 10px; background: linear-gradient(180deg, var(--acc), #059669); color: #0b0f18; font-family: var(--mono); font-size: 10px; font-weight: 800; padding: 4px 9px; border-radius: 10px; letter-spacing: 0.08em;">LVL <span id="armyLevel">1</span></div>
+            <div style="position: absolute; bottom: 4px; right: 10px; background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.3); color: var(--acc2); font-family: var(--mono); font-size: 10px; font-weight: 800; padding: 4px 9px; border-radius: 10px; letter-spacing: 0.08em;"><span id="statAccounts">—</span> ACCTS</div>
+          </div>
+          <div style="text-align: center; margin-bottom: 14px;">
+            <div class="op-name" id="opName" style="font-size: 15px; letter-spacing: 0.1em;">—</div>
+            <div id="armyRank" style="font-family: var(--mono); font-size: 11px; color: var(--acc2); letter-spacing: 0.12em; margin-top: 2px; font-weight: 700;">RECRUIT</div>
+            <div class="discord-id" id="discordId" style="font-family: var(--mono); font-size: 10px; color: var(--amber); letter-spacing: 0.08em; margin-top: 8px;">
+              <span class="dot amb" style="display:inline-block; margin-right:4px;"></span>JOIN AS: <span id="discordWho" style="color: var(--acc2); font-weight: 700;">checking…</span>
+            </div>
+          </div>
+          <div id="opHandle" hidden></div>
+          <div class="vitals">
+            <button class="vital" data-scope="kicked" style="--tc: var(--acc2)"><div class="vv" id="nKicked">0</div><div class="vl">Kicked</div></button>
+            <button class="vital" data-scope="notjoined" style="--tc: var(--amber)"><div class="vv" id="nNj">0</div><div class="vl">Not Joined</div></button>
+            <button class="vital selected" data-scope="both" style="--tc: var(--cyan)"><div class="vv" id="nBoth">0</div><div class="vl">Eligible</div></button>
+          </div>
+        </div>
+
+        <div class="right-col">
+        <div id="resumeLine" class="target-line" hidden style="display: flex; gap: 10px; align-items: center; justify-content: space-between;">
+          <span id="resumeText" style="flex: 1;"></span>
+          <button id="resetBtn" class="btn" style="padding: 6px 10px; font-size: 11px;">RESET</button>
+        </div>
+
+        <div class="target-line" id="targetLine">AWAITING COMMAND</div>
+
+        <div id="scope" hidden>
+          <button data-scope="kicked"></button><button data-scope="notjoined"></button><button data-scope="both" class="on"></button>
+        </div>
+        <span id="scopeCount" hidden></span><span id="scopeKickedC" hidden></span><span id="scopeNjC" hidden></span><span id="scopeBothC" hidden></span>
+
+        <div class="panel" id="pickerPanel" hidden>
+          <div class="panel-h"><span class="dot live"></span><span class="t">Pick Targets</span><span class="count" id="pickerCount">0 selected</span></div>
+          <div class="panel-b">
+            <div style="display: flex; gap: 8px; margin-bottom: 8px;">
+              <input id="pickerSearch" class="btn" type="text" placeholder="filter by name…" style="flex:1; padding: 6px 10px; font-size: 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08);">
+              <button id="pickerAll" class="btn" style="padding: 6px 10px; font-size: 11px;">ALL</button>
+              <button id="pickerNone" class="btn" style="padding: 6px 10px; font-size: 11px;">NONE</button>
+              <button id="importBtn" class="btn" style="padding: 6px 10px; font-size: 11px; color: var(--acc2); border-color: rgba(16,185,129,0.4);" title="Import BOMBA Discover export">⬇ IMPORT</button>
+              <button id="clearImportsBtn" class="btn" style="padding: 6px 10px; font-size: 11px; color: #fbbf24; border-color: rgba(251,191,36,0.4);" title="Clear imported targets so only live BOMBA data shows">× IMPORTS</button>
+              <button id="pickerDismiss" class="btn" style="padding: 6px 10px; font-size: 11px; color: #f87171; border-color: rgba(239,68,68,0.3);" title="Dismiss everything currently shown (locally)">× SHOWN</button>
+            </div>
+            <div id="pickerList" style="max-height: 60vh; overflow-y: auto; display: flex; flex-direction: column; gap: 2px;"></div>
+          </div>
+        </div>
+        </div>
+
+        <button id="startBtn" class="btn primary big" disabled>INITIATE REJOIN</button>
+        <p class="err" id="queueNote" style="color: var(--muted);"></p>
+      </section>
+
+      <section id="run" class="screen" hidden>
+        <div class="cmdbar">
+          <div class="brand"><div class="logo"><span style="font-size:22px">💣</span></div><div style="min-width:0"><h1 id="runSummary">OPERATING</h1><div class="sub">LIVE FEED</div></div></div>
+          <div class="spacer"></div>
+          <button id="stopBtn" class="hchip" style="color: #f87171; border-color: rgba(239,68,68,0.3);">ABORT</button>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><span class="dot live"></span><span class="t">Progress</span><span class="count" id="feedMetric">0 joined</span></div>
+          <div class="panel-b"><div class="progress-wrap"><div class="progress-track"><div class="progress-fill" id="progressFill"></div></div><div class="progress-label" id="progressLabel">0 / 0</div></div></div>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><span class="dot live"></span><span class="t">Incoming Rejoins</span><span class="count" id="feedScope">live</span></div>
+          <div class="panel-b">
+            <div class="run-tabs" id="runTabs" style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
+              <button class="run-tab on" data-tab="all" style="padding:6px 12px; font-size:11px; font-family:var(--mono); letter-spacing:0.12em; border-radius:8px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); color:var(--fg); cursor:pointer;">ALL <span id="tc-all">0</span></button>
+              <button class="run-tab" data-tab="pending" style="padding:6px 12px; font-size:11px; font-family:var(--mono); letter-spacing:0.12em; border-radius:8px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); color:var(--muted); cursor:pointer;">PENDING <span id="tc-pending">0</span></button>
+              <button class="run-tab" data-tab="joining" style="padding:6px 12px; font-size:11px; font-family:var(--mono); letter-spacing:0.12em; border-radius:8px; background:rgba(34,211,238,0.08); border:1px solid rgba(34,211,238,0.2); color:var(--cyan); cursor:pointer;">JOINING <span id="tc-joining">0</span></button>
+              <button class="run-tab" data-tab="done" style="padding:6px 12px; font-size:11px; font-family:var(--mono); letter-spacing:0.12em; border-radius:8px; background:rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.2); color:var(--acc2); cursor:pointer;">JOINED <span id="tc-done">0</span></button>
+              <button class="run-tab" data-tab="skipped" style="padding:6px 12px; font-size:11px; font-family:var(--mono); letter-spacing:0.12em; border-radius:8px; background:rgba(239,68,68,0.08); border:1px solid rgba(239,68,68,0.2); color:#fecaca; cursor:pointer;">FAILED <span id="tc-skipped">0</span></button>
+            </div>
+            <ul id="runList" class="feed-list" style="max-height: 60vh; overflow-y: auto;"></ul>
+          </div>
+        </div>
+        <button id="backBtn" class="btn ghost" hidden>◀ RETURN TO CONSOLE</button>
+      </section>
+
+      <div id="missionOv" class="ov" hidden>
+        <div class="modal">
+          <div class="modal-h"><div class="mic" id="missionIcon"></div><div class="meta"><div class="mt" id="missionName">—</div><div class="msb" id="missionCode">—</div></div><button id="missionBack" class="x" title="Close">✕</button></div>
+          <div class="modal-b"><div class="tabbar" id="tabbar"></div><div class="tab-panel" id="tabPanel"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

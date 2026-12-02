@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BOMBA Rejoin — Install</title>
+    <style>
+      :root { --bg:#0b0f18; --fg:#e6e6ee; --muted:rgba(230,230,238,0.55); --card:rgba(255,255,255,0.03); --border:rgba(255,255,255,0.08); --accent:#10b981; --accent-soft:rgba(16,185,129,0.15); }
+      *{box-sizing:border-box}
+      body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"Inter","Segoe UI",system-ui,sans-serif;min-height:100vh}
+      .wrap{max-width:720px;margin:0 auto;padding:40px 24px}
+      h1{font-size:28px;margin:0 0 8px}
+      p.sub{color:var(--muted);margin:0 0 32px}
+      .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:24px;margin:16px 0}
+      a.dl{display:inline-flex;align-items:center;gap:10px;background:var(--accent-soft);border:1px solid rgba(16,185,129,0.4);color:#a7f3d0;padding:12px 18px;border-radius:10px;text-decoration:none;font-weight:600;letter-spacing:.02em}
+      a.dl:hover{background:rgba(16,185,129,0.22)}
+      ol{padding-left:20px;margin:12px 0}
+      ol li{margin:8px 0}
+      code{background:rgba(255,255,255,0.08);padding:2px 6px;border-radius:4px;font-family:ui-monospace,monospace;font-size:12px}
+      kbd{background:#1f2937;border:1px solid #374151;border-bottom-width:2px;border-radius:4px;padding:1px 5px;font-family:ui-monospace,monospace;font-size:11px}
+      .note{color:var(--muted);font-size:12px;margin-top:4px}
+      .brand{display:inline-grid;place-items:center;width:40px;height:40px;border-radius:10px;background:var(--accent-soft);color:var(--accent);font-weight:800;letter-spacing:.04em;margin-bottom:16px}
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="brand">BR</div>
+      <h1>BOMBA Rejoin</h1>
+      <p class="sub">A Chrome/Edge/Brave extension that rejoins your BOMBA accounts' servers from your own browser session — Discord sees a real human on a real client, so you don't get flagged.</p>
+
+      <div class="card">
+        <a class="dl" href="./download.zip" download>Download the extension (.zip)</a>
+        <p class="note">The zip is rebuilt by the server from the latest extension source.</p>
+      </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 12px;font-size:16px">Install (Chrome / Edge / Brave)</h2>
+        <ol>
+          <li>Unzip the download.</li>
+          <li>Open <code>chrome://extensions</code>.</li>
+          <li>Turn on <strong>Developer mode</strong> (top-right).</li>
+          <li>Click <strong>Load unpacked</strong> and pick the unzipped folder.</li>
+          <li>Pin "BOMBA Rejoin" to the toolbar so you can open it with one click.</li>
+        </ol>
+        <p class="note"><strong>Windows users:</strong> you MUST right-click the zip and pick "Extract All" first — Windows Chrome will refuse the zip itself. Point "Load unpacked" at the extracted folder, not the zip.</p>
+      </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 12px;font-size:16px">Troubleshooting on Windows</h2>
+        <ol>
+          <li><strong>Extension won't load:</strong> make sure you extracted the zip (not loading it directly). The extracted folder must contain <code>manifest.json</code> directly at the top level.</li>
+          <li><strong>"Debugger attach" yellow banner:</strong> normal — the extension drives Discord through Chrome's own debugger protocol. Click "Cancel" to keep debugging; closing the banner stops joins.</li>
+          <li><strong>Captcha not solving:</strong> install the <strong>NopeCHA</strong> extension alongside this one. Both must be enabled.</li>
+          <li><strong>Edge instead of Chrome:</strong> works identically — open <code>edge://extensions</code> and follow the same steps.</li>
+        </ol>
+      </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 12px;font-size:16px">Use it</h2>
+        <ol>
+          <li>Open Discord in the same browser and log in with the account you want to rejoin servers to (usually a fresh one with no servers).</li>
+          <li>Click the extension icon → paste your BOMBA access code.</li>
+          <li>Pick servers from the Kicked / Not-joined lists (invite codes are pre-filled where we know them; paste your own for the rest).</li>
+          <li>Hit <strong>Join selected</strong>. The extension drives the Accept + rules + captcha flow in your tab, one server at a time. Watch the task list for live status.</li>
+        </ol>
+        <p class="note">Skipped servers (banned, invite expired, onboarding too complex) are noted and the run continues to the next.</p>
+      </div>
+    </div>
+  </body>
+</html>

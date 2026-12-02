@@ -1,0 +1,100 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECRETS AND OPERATOR DATA — never commit these.
+#  Anyone cloning this repo supplies their own; the app starts empty.
+# ─────────────────────────────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+api_key.txt
+keys.txt
+activekey.json
+accounts.json
+accounts.json.bak
+ips.txt
+*.bak
+
+# Browser profiles hold LIVE Discord session cookies and tokens. Committing one
+# is equivalent to publishing the accounts themselves.
+chrome_bot_profile/
+chrome_bot_profile_*/
+chrome_bomba_audit_profile/
+*_profile/
+*_profile_*/
+
+# Local state and history — account emails, server names, join outcomes.
+discord_bot.db
+discord_bot.db-wal
+discord_bot.db-shm
+*.sqlite
+*.sqlite3
+bot.log
+bot.log.*
+*.log
+join_progress.json
+server_join_log.txt
+newserv.txt
+servers copy.txt
+captcha_shots/
+screenshots/
+shots/
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  BUILD OUTPUT AND VENDORED BINARIES
+#  Too large for git, and rebuilt per platform by CI.
+# ─────────────────────────────────────────────────────────────────────────────
+dist-python/
+dist/
+# Anchored patterns only match at the repo root, so this needs the full
+# path: PyInstaller's work folder lives under desktop/, and left out it
+# staged a 39 MB botapi.exe plus its .pkg/.pyz intermediates.
+desktop/build/_work/
+**/build/_work/
+desktop/dist/
+desktop/node_modules/
+node_modules/
+
+# The bundled browser is fetched per platform at build time by
+# desktop/build/fetch-chromium.mjs — see that file for why it is not vendored.
+desktop/resources/chromium/
+
+# Standalone tools that happen to live in the repo root.
+cloudflared.exe
+ngrok.exe
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  PYTHON / EDITOR / OS NOISE
+# ─────────────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# hcaptcha_challenger scratch: captcha images written at runtime.
+tmp/
+.challenge/
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  LOCAL BACKUP COPIES — these carried REAL DATA.
+#  A content scan of the staged tree found 20 live account emails in
+#  "accounts copy.json" and a hardcoded Google API key in "main copy 2.py".
+#  Filename rules alone missed them because they are not named accounts.json.
+#  Anything that is a personal copy of a working file stays out of the repo.
+# ─────────────────────────────────────────────────────────────────────────────
+*copy*.json
+*copy*.py
+* copy.*
+* copy */
+oldpys/
+mainORIGINALBEFOREUPDATE.py

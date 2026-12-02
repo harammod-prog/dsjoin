@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'" />
+  <title>Bot Console</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="editor.css" />
+</head>
+<body>
+  <!-- ───────────────── Icon sprite (inline, no external assets) ───────────────── -->
+  <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-dashboard" viewBox="0 0 24 24">
+      <path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-16v5h6V4h-6Z"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-control" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <path d="M10.3 9.2 15 12l-4.7 2.8V9.2Z" fill="currentColor"/>
+    </symbol>
+    <symbol id="i-accounts" viewBox="0 0 24 24">
+      <circle cx="12" cy="8.2" r="3.6" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <path d="M4.8 20c.7-3.7 3.6-5.8 7.2-5.8s6.5 2.1 7.2 5.8"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-servers" viewBox="0 0 24 24">
+      <rect x="3.6" y="4.4" width="16.8" height="5.6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <rect x="3.6" y="14" width="16.8" height="5.6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <circle cx="7.4" cy="7.2" r="1" fill="currentColor"/>
+      <circle cx="7.4" cy="16.8" r="1" fill="currentColor"/>
+    </symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="2.9" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <path d="M12 3.4v2.1M12 18.5v2.1M4.9 7.9l1.8 1.1M17.3 15l1.8 1.1M4.9 16.1l1.8-1.1M17.3 9l1.8-1.1"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-editor" viewBox="0 0 24 24">
+      <path d="M13.4 3.6H6.8a1.8 1.8 0 0 0-1.8 1.8v13.2a1.8 1.8 0 0 0 1.8 1.8h10.4a1.8 1.8 0 0 0 1.8-1.8V9.2l-5.6-5.6Z"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+      <path d="M13.4 3.6V9.2H19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+      <path d="M10.6 13.2 9 14.8l1.6 1.6M13.4 13.2l1.6 1.6-1.6 1.6"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-logs" viewBox="0 0 24 24">
+      <path d="M5.4 4.6h13.2v14.8H5.4z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+      <path d="M8.3 8.6h7.4M8.3 12h7.4M8.3 15.4h4.4"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5.2 19 12 7.5 18.8V5.2Z" fill="currentColor"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5.4h3.1v13.2H8zM12.9 5.4H16v13.2h-3.1z" fill="currentColor"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.4" y="6.4" width="11.2" height="11.2" rx="1.6" fill="currentColor"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M19 12a7 7 0 1 1-2.6-5.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      <path d="M19 4.6V8h-3.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24">
+      <path d="M5.8 7.4h12.4M9.2 7.4V5.6h5.6v1.8M7.4 7.4l.8 11.2h7.6l.8-11.2"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+      <path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path d="M20 14.2A8.4 8.4 0 0 1 9.8 4a8.4 8.4 0 1 0 10.2 10.2Z"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24">
+      <path d="M2.8 12S6.4 5.8 12 5.8 21.2 12 21.2 12 17.6 18.2 12 18.2 2.8 12 2.8 12Z"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+      <circle cx="12" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="1.7"/>
+    </symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24">
+      <path d="M4.4 9A14 14 0 0 0 2.8 12S6.4 18.2 12 18.2c1.5 0 2.9-.4 4.1-1M9.6 6.2A8.6 8.6 0 0 1 12 5.8c5.6 0 9.2 6.2 9.2 6.2a16 16 0 0 1-2.4 3.2"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+      <path d="M4.4 4.4l15.2 15.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+      <path d="M15.6 15.6 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24">
+      <path d="M12 5.6v12.8M5.6 12h12.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24">
+      <path d="M5.6 12h12.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="M5.4 12.6l4.2 4.2 9-9.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24">
+      <path d="M12 4.6 21 19.4H3L12 4.6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M12 10v3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      <circle cx="12" cy="16.4" r="1.05" fill="currentColor"/>
+    </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24">
+      <path d="M6.4 6.4l11.2 11.2M17.6 6.4 6.4 17.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24">
+      <path d="M12 16.4V5.2M7.8 9.4 12 5.2l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M4.8 18.8h14.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-fleet" viewBox="0 0 24 24">
+      <path d="M4 19.2V11m5 8.2V5.6m5 13.6v-6.4m5 6.4V8.4"
+            fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-worker" viewBox="0 0 24 24">
+      <rect x="4.2" y="4.2" width="15.6" height="15.6" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <circle cx="12" cy="12" r="2.6" fill="currentColor"/>
+    </symbol>
+  </svg>
+
+  <!-- ───────────────── Ambient background orbs (decorative) ───────────────── -->
+  <div class="orbs" aria-hidden="true">
+    <span class="orb orb--1"></span>
+    <span class="orb orb--2"></span>
+    <span class="orb orb--3"></span>
+  </div>
+
+  <!-- ───────────────── Bridge-missing banner ───────────────── -->
+  <div id="bridgeBanner" class="bridge-banner" hidden role="alert">
+    <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+    <div class="bridge-banner__text">
+      <strong>Desktop bridge unavailable.</strong>
+      <span>This page is running outside the Bot Console app, so it cannot reach the bot API.
+        Launch it with the desktop app (<code>npm start</code>) to control the bot.</span>
+    </div>
+  </div>
+
+  <div class="shell">
+    <!-- ───────────────── Sidebar ───────────────── -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><use href="#i-worker"></use></svg>
+        </div>
+        <div class="brand__text">
+          <span class="brand__name">Bot Console</span>
+          <span class="brand__sub" id="brandVersion">local control panel</span>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav" aria-label="Sections">
+        <button class="nav__item" type="button" data-tab="dashboard" aria-current="page">
+          <svg class="icon" aria-hidden="true"><use href="#i-dashboard"></use></svg><span>Dashboard</span>
+        </button>
+        <button class="nav__item" type="button" data-tab="control">
+          <svg class="icon" aria-hidden="true"><use href="#i-control"></use></svg><span>Control</span>
+        </button>
+        <button class="nav__item" type="button" data-tab="accounts">
+          <svg class="icon" aria-hidden="true"><use href="#i-accounts"></use></svg><span>Accounts</span>
+          <span class="nav__badge" id="navAccountsCount" hidden></span>
+        </button>
+        <button class="nav__item" type="button" data-tab="proxies">
+          <svg class="icon" aria-hidden="true"><use href="#i-servers"></use></svg><span>Proxies</span>
+        </button>
+        <button class="nav__item" type="button" data-tab="fleet">
+          <svg class="icon" aria-hidden="true"><use href="#i-fleet"></use></svg><span>Fleet stats</span>
+        </button>
+        <button class="nav__item" type="button" data-tab="logs">
+          <svg class="icon" aria-hidden="true"><use href="#i-logs"></use></svg><span>Logs</span>
+        </button>
+        <button class="nav__item" type="button" data-tab="settings">
+          <svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar__foot">
+        <div class="side-status">
+          <span class="dot" id="sideDot" data-state="unknown" aria-hidden="true"></span>
+          <span class="side-status__label" id="sideStatusLabel">Connecting…</span>
+        </div>
+        <div class="side-status__meta" id="sideStatusMeta">—</div>
+      </div>
+    </aside>
+
+    <!-- ───────────────── Main ───────────────── -->
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar__title">
+          <h1 id="pageTitle">Dashboard</h1>
+          <p id="pageSubtitle">Live state of the automation run.</p>
+        </div>
+        <div class="topbar__actions">
+          <span class="conn-pill" id="connPill" data-state="unknown">
+            <span class="dot" data-state="unknown" aria-hidden="true"></span>
+            <span id="connPillText">Connecting…</span>
+          </span>
+          <button class="btn btn--ghost btn--icon" type="button" id="refreshBtn" title="Refresh now" aria-label="Refresh now">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          </button>
+          <button class="btn btn--ghost btn--icon" type="button" id="themeBtn" title="Toggle theme" aria-label="Toggle colour theme">
+            <svg class="icon" id="themeIcon" aria-hidden="true"><use href="#i-sun"></use></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="content" id="content">
+
+        <!-- ══════════ Dashboard ══════════ -->
+        <section class="panel" id="panel-dashboard" data-panel="dashboard">
+          <div class="status-card" id="statusCard" data-state="unknown">
+            <div class="status-card__main">
+              <span class="status-card__eyebrow">Bot state</span>
+              <div class="status-card__row">
+                <span class="dot dot--lg" id="statusDot" data-state="unknown" aria-hidden="true"></span>
+                <!-- Deliberately empty: the label is a skeleton until the first
+                     poll resolves. "Unknown" is never a displayed value. -->
+                <span class="status-card__label is-pending" id="statusLabel"></span>
+              </div>
+              <div class="status-card__meta" id="statusMeta">Waiting for the first status poll…</div>
+              <!-- Quick launch: the three things main.py asks for at startup.
+                   These are the SAME values the Control tab holds, kept in sync
+                   both ways, so there is only ever one run configuration. -->
+              <div class="quick" id="quickRun">
+                <label class="quick__field">
+                  <span class="quick__label">Method</span>
+                  <select class="input input--sm" id="quickStrategy"></select>
+                </label>
+                <label class="quick__field quick__field--narrow">
+                  <span class="quick__label">Workers</span>
+                  <input class="input input--sm" type="number" id="quickWorkers" min="1" max="32" step="1" />
+                </label>
+                <label class="quick__field">
+                  <span class="quick__label">Network</span>
+                  <select class="input input--sm" id="quickNetwork">
+                    <option value="own">This machine's IP</option>
+                    <option value="proxies">Proxies from ips.txt</option>
+                  </select>
+                </label>
+                <span class="quick__hint" id="quickHint"></span>
+              </div>
+            </div>
+            <!-- Run controls are state-driven: only the applicable ones render. -->
+            <div class="status-card__actions">
+              <button class="btn btn--primary" type="button" id="btnStart" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Start run</span>
+              </button>
+              <button class="btn" type="button" id="btnPause" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>Pause</span>
+              </button>
+              <button class="btn btn--primary" type="button" id="btnResume" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Resume</span>
+              </button>
+              <button class="btn btn--danger" type="button" id="btnStop" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg><span>Stop</span>
+              </button>
+              <button class="btn btn--primary" type="button" id="btnRetryConn" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>Retry connection</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="stat-grid" id="statGrid"></div>
+
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Server verification</h2>
+                <p class="card__sub">The servers the fleet is in, by verification state.</p>
+              </div>
+            </div>
+            <div class="progress-list" id="dashProgress"></div>
+          </div>
+
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Workers</h2>
+                <p class="card__sub">What each browser worker is doing right now, refreshed every 3 seconds.</p>
+              </div>
+              <div class="card__tools">
+                <span class="tag" id="workerIpTag" hidden></span>
+                <span class="tag" data-tone="accent" id="workerCountTag">0 active</span>
+              </div>
+            </div>
+            <div class="worker-grid" id="workerGrid"></div>
+          </div>
+        </section>
+
+        <!-- ══════════ Control ══════════ -->
+        <section class="panel" id="panel-control" data-panel="control" hidden>
+          <form class="card" id="runForm" novalidate>
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Run configuration</h2>
+                <p class="card__sub">Same choices as the terminal wizard. Applied when the run starts.</p>
+              </div>
+            </div>
+
+            <fieldset class="field-group">
+              <legend class="field-group__legend">Network</legend>
+              <div class="choice-row">
+                <label class="choice">
+                  <input type="radio" name="network" value="own" checked />
+                  <span class="choice__body">
+                    <span class="choice__title">Use my own IP (no proxies)</span>
+                    <span class="choice__desc">Everything runs through this machine's connection.</span>
+                  </span>
+                </label>
+                <label class="choice">
+                  <input type="radio" name="network" value="proxies" />
+                  <span class="choice__body">
+                    <span class="choice__title">Use proxies from ips.txt</span>
+                    <span class="choice__desc">
+                      Rotate the endpoint pool.
+                      <span class="choice__hint" id="ipsHint">checking pool…</span>
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="field-group">
+              <legend class="field-group__legend">Captcha strategy</legend>
+              <div class="strategy-grid" id="strategyGrid"></div>
+            </fieldset>
+
+            <fieldset class="field-group">
+              <legend class="field-group__legend">Workers</legend>
+              <div class="stepper-row">
+                <div class="stepper">
+                  <button class="stepper__btn" type="button" id="workersDown" aria-label="Fewer workers">
+                    <svg class="icon" aria-hidden="true"><use href="#i-minus"></use></svg>
+                  </button>
+                  <input class="stepper__input" type="number" id="workersInput" min="1" max="32" step="1" value="3"
+                         inputmode="numeric" aria-label="Number of workers" />
+                  <button class="stepper__btn" type="button" id="workersUp" aria-label="More workers">
+                    <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                  </button>
+                </div>
+                <p class="help">One Chromium browser per worker. More workers means more CPU and RAM.</p>
+              </div>
+            </fieldset>
+
+            <div class="run-bar">
+              <div class="run-bar__summary" id="runSummary">—</div>
+              <button class="btn btn--primary btn--xl" type="submit" id="btnRunStart">
+                <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Start run</span>
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <!-- ══════════ Accounts ══════════ -->
+        <section class="panel" id="panel-accounts" data-panel="accounts" hidden>
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Add account</h2>
+                <p class="card__sub">Stored in accounts.json by the bot API.</p>
+              </div>
+            </div>
+            <form class="form-row form-row--3" id="addAccountForm" novalidate>
+              <label class="field">
+                <span class="field__label">Email</span>
+                <input class="input" type="email" id="accEmail" placeholder="name@gmx.com" autocomplete="off" required />
+              </label>
+              <label class="field">
+                <span class="field__label">Mail password</span>
+                <input class="input" type="password" id="accMailPw" autocomplete="off" required />
+              </label>
+              <label class="field">
+                <span class="field__label">Discord password</span>
+                <input class="input" type="password" id="accDiscordPw" autocomplete="off" required />
+              </label>
+              <div class="form-row__action">
+                <button class="btn btn--primary" type="submit" id="btnAddAccount">
+                  <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg><span>Add account</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="modal" id="accountsEditor" hidden>
+            <div class="modal__backdrop" data-close="1"></div>
+            <div class="modal__box" role="dialog" aria-modal="true" aria-labelledby="accEditorTitle">
+              <div class="modal__head">
+                <div>
+                  <h2 class="card__title" id="accEditorTitle">Edit accounts</h2>
+                  <p class="card__sub" id="accEditorSub">Every account, as text. Saving replaces accounts.json.</p>
+                </div>
+                <div class="card__tools">
+                  <div class="seg" role="group" aria-label="Format">
+                    <button class="seg__btn is-active" type="button" data-format="text">Text list</button>
+                    <button class="seg__btn" type="button" data-format="json">accounts.json</button>
+                  </div>
+                  <button class="btn btn--ghost btn--icon" type="button" id="accEditorClose" title="Close" aria-label="Close">
+                    <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="modal__body">
+                <textarea class="input input--area input--code modal__text" id="accEditorText"
+                          spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea>
+                <div class="import-report" id="accEditorReport" hidden></div>
+              </div>
+              <div class="modal__foot">
+                <span class="tag" id="accEditorStatus" data-tone="idle">Loading…</span>
+                <div class="modal__actions">
+                  <button class="btn btn--ghost" type="button" id="accEditorRevert">Revert</button>
+                  <button class="btn btn--ghost" type="button" id="accEditorCancel">Cancel</button>
+                  <button class="btn btn--primary" type="button" id="accEditorSave" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>Save accounts</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Accounts</h2>
+                <p class="card__sub" id="accountsSub">—</p>
+              </div>
+              <div class="card__tools">
+                <label class="search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <input class="search__input" type="search" id="accountsSearch" placeholder="Search email or status" aria-label="Search accounts" />
+                </label>
+                <button class="btn btn--ghost" type="button" id="btnAccountsEdit" title="Edit every account as text">
+                  <svg class="icon" aria-hidden="true"><use href="#i-editor"></use></svg><span>Edit</span>
+                </button>
+                <button class="btn btn--ghost" type="button" id="btnAccountsImport" title="Import accounts from a .txt or .json file">
+                  <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg><span>Import</span>
+                </button>
+                <button class="btn btn--ghost btn--icon" type="button" id="accountsRefresh" title="Reload accounts" aria-label="Reload accounts">
+                  <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                </button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th scope="col">Email</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Activity</th>
+                    <th scope="col" class="num">Servers</th>
+                    <th scope="col" class="num">Can post</th>
+                    <th scope="col" class="num">Needs verify</th>
+                    <th scope="col">Current IP</th>
+                    <th scope="col" class="actions-col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="accountsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ══════════ Fleet stats — built by accounts-detail.js on mount ══════════ -->
+        <section class="panel panel--fill" id="panel-fleet" data-panel="fleet" hidden></section>
+
+        <!-- ══════════ Settings ══════════ -->
+        <section class="panel" id="panel-settings" data-panel="settings" hidden>
+          <form class="card" id="settingsForm" novalidate>
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Credentials</h2>
+                <p class="card__sub" id="credSummary">Stored in the bot's local .env. Values are never shown until you ask for one.</p>
+              </div>
+              <button class="btn btn--ghost btn--icon" type="button" id="settingsRefresh" title="Reload config" aria-label="Reload config">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+              </button>
+            </div>
+
+            <!-- Missing-requirement banners, built by app.js from the active strategy. -->
+            <div class="cred-alerts" id="credAlerts"></div>
+
+            <fieldset class="field-group">
+              <legend class="field-group__legend" id="credNeededLegend">What the active strategy needs</legend>
+              <div class="form-grid" id="credNeededGrid"></div>
+            </fieldset>
+
+            <details class="fold" id="credOtherFold">
+              <summary class="fold__head">
+                <span class="fold__title">Other providers</span>
+                <span class="badge" data-tone="idle" id="credOtherTag">no keys</span>
+              </summary>
+              <div class="fold__body">
+                <p class="fold__note">Nothing the active strategy reads. Left alone, these change nothing.</p>
+                <div class="form-grid" id="credOtherGrid"></div>
+              </div>
+            </details>
+
+            <div class="card__head card__head--inner">
+              <div>
+                <h2 class="card__title">Proxy credentials</h2>
+                <p class="card__sub">Moved to the Proxies screen, next to the endpoints they authenticate. They still save to the same .env.</p>
+              </div>
+              <button class="btn btn--ghost" type="button" id="btnGoProxies" data-goto="proxies">
+                <svg class="icon" aria-hidden="true"><use href="#i-servers"></use></svg><span>Open Proxies</span>
+              </button>
+            </div>
+
+            <div class="card__head card__head--inner">
+              <div>
+                <h2 class="card__title">Run behaviour</h2>
+                <p class="card__sub">How far each account goes before it is considered finished.</p>
+              </div>
+            </div>
+            <div class="form-grid" id="behaviourGrid"></div>
+
+            <div class="form-actions form-actions--sticky">
+              <span class="help" id="settingsHint">Loading configuration…</span>
+              <div class="form-actions__btns">
+                <button class="btn" type="button" id="btnSettingsReset">Discard changes</button>
+                <button class="btn btn--primary" type="submit" id="btnSettingsSave">
+                  <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>Save settings</span>
+                </button>
+              </div>
+            </div>
+          </form>
+
+          <!-- ══════════ List files that used to live in the Editor tab ══════════
+               The Editor nav item is gone. accounts.json is edited on the
+               Accounts screen and ips.txt on the Proxies screen; these two have
+               no screen of their own, so they get a collapsible card here. The
+               body is filled by editor.js (mountEditor) on first open, so the
+               same validators, Save/Reload, import and export all still apply. -->
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">List files</h2>
+                <p class="card__sub">Plain-text files the bot reads from its data folder. Saving writes straight to disk.</p>
+              </div>
+            </div>
+
+            <details class="fold" id="keysFold">
+              <summary class="fold__head">
+                <span class="fold__title">Gemini API keys — keys.txt</span>
+                <span class="badge" data-tone="idle" id="keysFoldTag">not opened</span>
+              </summary>
+              <div class="fold__body">
+                <p class="fold__note">One key per line, # for comments. Tried before the paid GEMINI_API_KEY above.</p>
+                <div id="keysEditorHost"></div>
+              </div>
+            </details>
+
+            <details class="fold" id="serversFold">
+              <summary class="fold__head">
+                <span class="fold__title">Join list — servers.txt</span>
+                <span class="badge" data-tone="idle" id="serversFoldTag">not opened</span>
+              </summary>
+              <div class="fold__body">
+                <p class="fold__note">One per line: ServerName https://discord.gg/invite. Under the default strategy the browser extension owns joining, so this list is only read by the bot's own join loop.</p>
+                <div id="serversEditorHost"></div>
+              </div>
+            </details>
+          </div>
+
+          <!-- ══════════ Configuration backup ══════════ -->
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Configuration backup</h2>
+                <p class="card__sub">Write every run-behaviour setting to a JSON file, or read one back in. Nothing is applied until you confirm the preview.</p>
+              </div>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="exportSecrets" />
+              <span class="toggle__track" aria-hidden="true"><span class="toggle__knob"></span></span>
+              <span class="toggle__text">Include API keys and passwords</span>
+            </label>
+            <p class="field__hint" id="exportSecretsNote">Off: every key and password is written as "__omitted__", so the file is safe to keep or send and an import leaves your stored secrets alone.</p>
+            <div class="form-actions">
+              <span class="help" id="backupHint">Nothing exported yet.</span>
+              <div class="form-actions__btns">
+                <button class="btn" type="button" id="btnSettingsExport">
+                  <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg><span>Export settings</span>
+                </button>
+                <button class="btn" type="button" id="btnSettingsImport">
+                  <svg class="icon" aria-hidden="true"><use href="#i-logs"></use></svg><span>Import settings</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="modal" id="settingsImport" hidden>
+            <div class="modal__backdrop" data-close="1"></div>
+            <div class="modal__box" role="dialog" aria-modal="true" aria-labelledby="impTitle">
+              <div class="modal__head">
+                <div>
+                  <h2 class="card__title" id="impTitle">Import settings</h2>
+                  <p class="card__sub" id="impSub">Only the rows below change. Everything else is left exactly as it is.</p>
+                </div>
+                <div class="card__tools">
+                  <button class="btn btn--ghost btn--icon" type="button" id="impClose" title="Close" aria-label="Close">
+                    <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="modal__body">
+                <div class="table-wrap">
+                  <table class="table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Setting</th>
+                        <th scope="col">Now</th>
+                        <th scope="col">From file</th>
+                      </tr>
+                    </thead>
+                    <tbody id="impBody"></tbody>
+                  </table>
+                </div>
+                <div class="import-report" id="impReport" hidden></div>
+              </div>
+              <div class="modal__foot">
+                <span class="tag" id="impStatus" data-tone="idle">Reading…</span>
+                <div class="modal__actions">
+                  <button class="btn btn--ghost" type="button" id="impCancel">Cancel</button>
+                  <button class="btn btn--primary" type="button" id="impApply" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>Apply changes</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ══════════ Logs ══════════ -->
+        <section class="panel panel--fill" id="panel-logs" data-panel="logs" hidden>
+          <div class="card card--fill">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Live log</h2>
+                <p class="card__sub" id="logsSub">Streaming from the bot process.</p>
+              </div>
+              <div class="card__tools card__tools--wrap">
+                <div class="segmented" id="logLevels" role="group" aria-label="Log level filter">
+                  <button class="segmented__btn is-active" type="button" data-level="all">All</button>
+                  <button class="segmented__btn" type="button" data-level="info">Info</button>
+                  <button class="segmented__btn" type="button" data-level="warn">Warn</button>
+                  <button class="segmented__btn" type="button" data-level="error">Error</button>
+                </div>
+                <label class="search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <input class="search__input" type="search" id="logSearch" placeholder="Filter text" aria-label="Filter log text" />
+                </label>
+                <label class="toggle">
+                  <input type="checkbox" id="autoScroll" checked />
+                  <span class="toggle__track" aria-hidden="true"><span class="toggle__knob"></span></span>
+                  <span class="toggle__text">Auto-scroll</span>
+                </label>
+                <button class="btn btn--ghost" type="button" id="btnClearLogs">
+                  <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>Clear</span>
+                </button>
+              </div>
+            </div>
+            <div class="log-view" id="logView" tabindex="0" role="log" aria-live="polite" aria-label="Bot log"></div>
+            <div class="log-foot">
+              <span id="logCount">0 lines</span>
+              <span id="logHidden"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ══════════ Proxies ══════════
+             Replaces the old Editor tab. ips.txt is edited here; accounts.json
+             on the Accounts screen; keys.txt and servers.txt on Settings. -->
+        <section class="panel" id="panel-proxies" data-panel="proxies" hidden>
+
+          <div class="modal" id="proxiesEditor" hidden>
+            <div class="modal__backdrop" data-close="1"></div>
+            <div class="modal__box" role="dialog" aria-modal="true" aria-labelledby="proxyEditorTitle">
+              <div class="modal__head">
+                <div>
+                  <h2 class="card__title" id="proxyEditorTitle">Edit proxy list</h2>
+                  <p class="card__sub" id="proxyEditorSub">One proxy per line: host:port or host:start-end. # starts a comment. Saving replaces ips.txt.</p>
+                </div>
+                <div class="card__tools">
+                  <button class="btn btn--ghost" type="button" id="proxyEditorImport" title="Load a .txt or .list file into this box">
+                    <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg><span>Import file</span>
+                  </button>
+                  <button class="btn btn--ghost btn--icon" type="button" id="proxyEditorClose" title="Close" aria-label="Close">
+                    <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="modal__body">
+                <textarea class="input input--area input--code modal__text" id="proxyEditorText"
+                          spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"
+                          aria-label="Proxy endpoints, one per line"></textarea>
+                <div class="import-report" id="proxyEditorReport" hidden></div>
+              </div>
+              <div class="modal__foot">
+                <span class="tag" id="proxyEditorStatus" data-tone="idle">Loading…</span>
+                <div class="modal__actions">
+                  <button class="btn btn--ghost" type="button" id="proxyEditorRevert">Revert</button>
+                  <button class="btn btn--ghost" type="button" id="proxyEditorCancel">Cancel</button>
+                  <button class="btn btn--primary" type="button" id="proxyEditorSave" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>Save proxy list</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Proxy pool</h2>
+                <p class="card__sub" id="proxiesSub">—</p>
+              </div>
+              <div class="card__tools card__tools--wrap">
+                <label class="search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <input class="search__input" type="search" id="proxiesSearch" placeholder="Search endpoint or status" aria-label="Search proxy endpoints" />
+                </label>
+                <button class="btn btn--ghost" type="button" id="btnProxiesEdit" title="Edit ips.txt as text">
+                  <svg class="icon" aria-hidden="true"><use href="#i-editor"></use></svg><span>Edit</span>
+                </button>
+                <button class="btn btn--ghost" type="button" id="btnProxiesImport" title="Load a .txt or .list file into the editor for review">
+                  <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg><span>Import</span>
+                </button>
+                <button class="btn btn--ghost btn--icon" type="button" id="proxiesRefresh" title="Reload the proxy pool" aria-label="Reload the proxy pool">
+                  <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                </button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th scope="col">Endpoint</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">In use by</th>
+                    <th scope="col">Cooling until</th>
+                    <th scope="col" class="num">Failures</th>
+                    <th scope="col">Last failure</th>
+                  </tr>
+                </thead>
+                <tbody id="proxiesBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- These two are the SAME credential controls the Settings screen used
+               to host: app.js re-parents the live nodes here, so there is still
+               exactly one of each and they save through PUT /api/config. -->
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Proxy credentials</h2>
+                <p class="card__sub">Applied to every endpoint above, and handed to Anti-Captcha so its solve leaves from the same exit IP.</p>
+              </div>
+              <button class="btn btn--ghost btn--icon" type="button" id="proxyCredRefresh" title="Reload credentials" aria-label="Reload credentials">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+              </button>
+            </div>
+            <div class="form-grid" id="proxyCredGrid"></div>
+            <div class="form-actions">
+              <span class="help" id="proxyCredHint">Loading configuration…</span>
+              <div class="form-actions__btns">
+                <button class="btn btn--primary" type="button" id="btnProxyCredSave">
+                  <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>Save credentials</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </main>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

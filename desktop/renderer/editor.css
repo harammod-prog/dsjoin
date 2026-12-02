@@ -1,0 +1,661 @@
+/* ============================================================================
+   editor.css — raw text-file editor panel.
+
+   Every selector is scoped under .ed-host so nothing here can leak into
+   another tab. Colour, radius and type come from the app's custom properties;
+   each var() carries a fallback chain (spec name -> this app's name -> hex) so
+   the panel still looks right wherever it is dropped.
+   ========================================================================== */
+
+.ed-host {
+  display: flex;
+  min-height: 0;
+}
+
+.ed-host .ed {
+  /* local tokens, resolved from the app's theme with safe fallbacks */
+  --ed-bg: var(--bg, #0b0d12);
+  --ed-elev: var(--bg-elev, var(--surface, #11141b));
+  --ed-elev-2: var(--surface-2, #161a23);
+  --ed-elev-3: var(--surface-3, #1c2230);
+  --ed-hover: var(--surface-hover, #1f2635);
+  --ed-border: var(--border, #242a37);
+  --ed-border-strong: var(--border-strong, var(--border, #323a4b));
+  --ed-text: var(--text, #e8ecf4);
+  --ed-muted: var(--text-muted, #a4aec2);
+  --ed-dim: var(--text-dim, var(--text-muted, #717d93));
+  --ed-accent: var(--accent, #10b981);
+  --ed-accent-hover: var(--accent-hover, var(--accent, #34d399));
+  --ed-accent-soft: var(--accent-soft, rgba(16, 185, 129, 0.14));
+  --ed-on-accent: var(--text-invert, #0b0d12);
+  --ed-ok: var(--success, var(--ok, #3ddc84));
+  --ed-ok-soft: var(--ok-soft, rgba(61, 220, 132, 0.13));
+  --ed-warn: var(--warning, var(--warn, #f5b544));
+  --ed-warn-soft: var(--warn-soft, rgba(245, 181, 68, 0.14));
+  --ed-danger: var(--danger, #ff6b6b);
+  --ed-danger-soft: var(--danger-soft, rgba(255, 107, 107, 0.13));
+  --ed-r: var(--radius, var(--r-md, 9px));
+  --ed-r-sm: var(--r-0, 0);
+  --ed-font: var(--font-body, var(--font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif));
+  --ed-font-head: var(--font-head, var(--ed-font));
+  --ed-mono: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  --ed-shadow: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.35));
+  --ed-ring: var(--ring, var(--accent, #10b981));
+
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  gap: 10px;
+  font-family: var(--ed-font);
+  color: var(--ed-text);
+}
+
+/* ─────────────────────────── shared bits ─────────────────────────── */
+
+.ed-host .ed-icon {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  display: block;
+  color: currentColor;
+}
+
+.ed-host .ed-icon--sm {
+  width: 15px;
+  height: 15px;
+  stroke-width: 2;
+}
+
+.ed-host .ed-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.ed-host .ed-toolbar__grow {
+  flex: 1 1 auto;
+}
+
+.ed-host .ed-toolbar__sep {
+  width: 1px;
+  align-self: stretch;
+  margin: 3px 4px;
+  background: var(--ed-border);
+}
+
+/* ───────────────────────────── file tabs ───────────────────────────── */
+
+.ed-host .ed-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--ed-elev);
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r);
+}
+
+.ed-host .ed-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  min-height: 34px;
+  font: inherit;
+  font-size: var(--fs-sm, 13px);
+  font-family: var(--ed-mono);
+  color: var(--ed-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--ed-r-sm);
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.ed-host .ed-tab:hover {
+  color: var(--ed-text);
+  background: var(--ed-hover);
+}
+
+.ed-host .ed-tab:focus-visible {
+  outline: 2px solid var(--ed-ring);
+  outline-offset: 1px;
+}
+
+.ed-host .ed-tab.is-active {
+  color: var(--ed-text);
+  background: var(--ed-elev-3);
+  border-color: var(--ed-border-strong);
+  box-shadow: inset 0 -2px 0 0 var(--ed-accent);
+}
+
+.ed-host .ed-tab__icon {
+  width: 16px;
+  height: 16px;
+  color: var(--ed-dim);
+}
+
+.ed-host .ed-tab.is-active .ed-tab__icon {
+  color: var(--ed-accent);
+}
+
+.ed-host .ed-tab__dirty {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ed-warn);
+  flex: 0 0 auto;
+}
+
+/* ───────────────────────────── toolbar ───────────────────────────── */
+
+.ed-host .ed-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px;
+  background: var(--ed-elev);
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r);
+}
+
+.ed-host .ed-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  min-height: 34px;
+  font: inherit;
+  font-size: var(--fs-sm, 13px);
+  font-weight: 500;
+  color: var(--ed-text);
+  background: var(--ed-elev-2);
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r-sm);
+  box-shadow: var(--ed-shadow);
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.ed-host .ed-btn:hover:not(:disabled) {
+  background: var(--ed-hover);
+  border-color: var(--ed-border-strong);
+}
+
+.ed-host .ed-btn:focus-visible {
+  outline: 2px solid var(--ed-ring);
+  outline-offset: 1px;
+}
+
+.ed-host .ed-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.ed-host .ed-btn .ed-icon {
+  color: var(--ed-muted);
+}
+
+.ed-host .ed-btn:hover:not(:disabled) .ed-icon {
+  color: var(--ed-text);
+}
+
+/* Emerald on an emerald wash, not white on the accent fill (UX fix 1). */
+.ed-host .ed-btn--primary {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.ed-host .ed-btn--primary:hover:not(:disabled) {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.3);
+  border-color: rgba(16, 185, 129, 0.5);
+  box-shadow: 0 0 20px rgba(16, 185, 129, 0.15);
+}
+
+.ed-host .ed-btn--primary .ed-icon,
+.ed-host .ed-btn--primary:hover:not(:disabled) .ed-icon {
+  color: currentColor;
+}
+
+/* search box */
+
+.ed-host .ed-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 10px;
+  min-height: 34px;
+  background: var(--ed-elev-2);
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r-sm);
+}
+
+.ed-host .ed-search:focus-within {
+  border-color: var(--ed-accent);
+  box-shadow: 0 0 0 3px var(--ed-accent-soft);
+}
+
+.ed-host .ed-search__icon {
+  width: 16px;
+  height: 16px;
+  color: var(--ed-dim);
+}
+
+.ed-host .ed-search__input {
+  width: 170px;
+  padding: 6px 0;
+  font: inherit;
+  font-size: var(--fs-sm, 13px);
+  color: var(--ed-text);
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+
+.ed-host .ed-search__input::placeholder {
+  color: var(--ed-dim);
+}
+
+.ed-host .ed-search__input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.ed-host .ed-search__count {
+  font-family: var(--ed-mono);
+  font-size: var(--fs-xs, 12px);
+  white-space: nowrap;
+  color: var(--ed-dim);
+}
+
+.ed-host .ed-search[data-result="hit"] .ed-search__count {
+  color: var(--ed-accent);
+}
+
+.ed-host .ed-search[data-result="none"] .ed-search__count {
+  color: var(--ed-warn);
+}
+
+.ed-host .ed-search__nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--ed-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--ed-r-sm);
+  cursor: pointer;
+}
+
+.ed-host .ed-search__nav:hover:not(:disabled) {
+  color: var(--ed-text);
+  background: var(--ed-hover);
+}
+
+.ed-host .ed-search__nav:focus-visible {
+  outline: 2px solid var(--ed-ring);
+  outline-offset: 1px;
+}
+
+.ed-host .ed-search__nav:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ───────────────────────────── notice ───────────────────────────── */
+
+.ed-host .ed-notice {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 10px;
+  font-size: var(--fs-sm, 13px);
+  line-height: 1.45;
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r-sm);
+  background: var(--ed-elev-2);
+}
+
+.ed-host .ed-notice[hidden] {
+  display: none;
+}
+
+.ed-host .ed-notice[data-level="bad"] {
+  color: var(--ed-danger);
+  background: var(--ed-danger-soft);
+  border-color: var(--ed-danger);
+}
+
+.ed-host .ed-notice[data-level="warn"] {
+  color: var(--ed-warn);
+  background: var(--ed-warn-soft);
+  border-color: var(--ed-warn);
+}
+
+.ed-host .ed-notice[data-level="ok"] {
+  color: var(--ed-ok);
+  background: var(--ed-ok-soft);
+  border-color: var(--ed-ok);
+}
+
+.ed-host .ed-notice__icon {
+  margin-top: 1px;
+}
+
+.ed-host .ed-notice__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ed-host .ed-notice__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  flex: 0 0 auto;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: var(--ed-r-sm);
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.ed-host .ed-notice__close:hover {
+  opacity: 1;
+}
+
+.ed-host .ed-notice__close:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+}
+
+/* ─────────────────────────── editor pane ─────────────────────────── */
+
+.ed-host .ed-pane {
+  --ed-line-h: 21px;
+  --ed-pad-y: 10px;
+
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 220px;
+  overflow: hidden;
+  background: var(--ed-elev);
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r);
+  box-shadow: var(--ed-shadow);
+}
+
+.ed-host .ed-pane:focus-within {
+  border-color: var(--ed-border-strong);
+}
+
+.ed-host .ed-gutter {
+  flex: 0 0 auto;
+  overflow: hidden;
+  padding: 0 10px 0 12px;
+  background: var(--ed-elev-2);
+  border-right: 1px solid var(--ed-border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ed-host .ed-gutter__inner {
+  padding: var(--ed-pad-y) 0;
+  font-family: var(--ed-mono);
+  font-size: var(--fs-sm, 13px);
+  line-height: var(--ed-line-h);
+  text-align: right;
+  white-space: pre;
+  color: var(--ed-dim);
+  font-variant-numeric: tabular-nums;
+  will-change: transform;
+}
+
+.ed-host .ed-gutter__inner.is-plain {
+  color: var(--ed-dim);
+}
+
+.ed-host .ed-ln {
+  display: block;
+  min-width: 2ch;
+  line-height: var(--ed-line-h);
+}
+
+.ed-host .ed-ln.is-caret {
+  color: var(--ed-accent);
+  font-weight: 600;
+}
+
+.ed-host .ed-area {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: block;
+  padding: var(--ed-pad-y) 14px;
+  margin: 0;
+  font-family: var(--ed-mono);
+  font-size: var(--fs-sm, 13px);
+  line-height: var(--ed-line-h);
+  tab-size: 2;
+  -moz-tab-size: 2;
+  color: var(--ed-text);
+  background: transparent;
+  border: 0;
+  outline: none;
+  resize: none;
+  white-space: pre;
+  overflow: auto;
+  overflow-wrap: normal;
+  caret-color: var(--ed-accent);
+}
+
+.ed-host .ed-area::placeholder {
+  color: var(--ed-dim);
+}
+
+.ed-host .ed-area::selection {
+  background: var(--ed-accent-soft);
+  color: var(--ed-text);
+}
+
+.ed-host .ed-area:read-only {
+  color: var(--ed-muted);
+}
+
+/* ───────────────────────────── status bar ───────────────────────────── */
+
+.ed-host .ed-status {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  font-size: var(--fs-xs, 12px);
+  background: var(--ed-elev);
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r);
+}
+
+.ed-host .ed-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 8px;
+  min-width: 0;
+  border: 1px solid var(--ed-border);
+  border-radius: 999px;
+  background: var(--ed-elev-2);
+  color: var(--ed-muted);
+}
+
+.ed-host .ed-state__dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.ed-host .ed-state__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.ed-host .ed-state__text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--ed-text);
+}
+
+.ed-host .ed-state[data-level="ok"] {
+  color: var(--ed-ok);
+  background: var(--ed-ok-soft);
+  border-color: var(--ed-ok);
+}
+
+.ed-host .ed-state[data-level="warn"] {
+  color: var(--ed-warn);
+  background: var(--ed-warn-soft);
+  border-color: var(--ed-warn);
+}
+
+.ed-host .ed-state[data-level="bad"] {
+  color: var(--ed-danger);
+  background: var(--ed-danger-soft);
+  border-color: var(--ed-danger);
+}
+
+.ed-host .ed-state[data-level="busy"] {
+  color: var(--ed-accent);
+  background: var(--ed-accent-soft);
+  border-color: var(--ed-accent);
+}
+
+.ed-host .ed-status__hint {
+  min-width: 0;
+  color: var(--ed-dim);
+  overflow-wrap: anywhere;
+}
+
+.ed-host .ed-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.ed-host .ed-metric {
+  padding: 3px 8px;
+  font-family: var(--ed-mono);
+  font-size: var(--fs-xs, 12px);
+  white-space: nowrap;
+  color: var(--ed-muted);
+  background: var(--ed-elev-2);
+  border: 1px solid var(--ed-border);
+  border-radius: var(--ed-r-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.ed-host .ed-metric--dirty {
+  color: var(--ed-warn);
+  background: var(--ed-warn-soft);
+  border-color: var(--ed-warn);
+}
+
+.ed-host .ed-metric[hidden] {
+  display: none;
+}
+
+/* ─────────────────────── narrow windows ─────────────────────── */
+
+@media (max-width: 860px) {
+  .ed-host .ed-search__input {
+    width: 120px;
+  }
+
+  .ed-host .ed-btn {
+    padding: 7px 10px;
+  }
+}
+
+@media (max-width: 700px) {
+  .ed-host .ed-btn span:not(.ed-sr) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .ed-host .ed-btn {
+    padding: 7px;
+  }
+}
+
+/* Light theme: the app flips its tokens, so only the gutter needs a nudge. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .ed-host .ed-gutter {
+    background: var(--ed-elev-3);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ed-host .ed-tab,
+  .ed-host .ed-btn {
+    transition: none;
+  }
+}
+
+/* A focus ring that survives accent-coloured surfaces (UX fix 10). */
+.ed-host .ed-btn:focus-visible,
+.ed-host .ed-tab:focus-visible,
+.ed-host .ed-search__input:focus-visible,
+.ed-host .ed-ta:focus-visible {
+  outline: 2px solid var(--acc, #10b981);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--bg, #05080a);
+}
+
+/* Nothing clickable under 32px (UX fix 10). */
+.ed-host .ed-btn,
+.ed-host .ed-tab {
+  min-height: 32px;
+}
+
+/* ───────────────────── embedded (single-file) host ─────────────────────
+   The editor is no longer a tab of its own: keys.txt and servers.txt are
+   mounted inside a collapsible card on the Settings screen. There is no
+   full-height panel to fill there, so the pane gets a bounded height and
+   the one-file tab strip is dropped (a tablist of one is just noise). */
+
+.ed-host--embed { display: block; }
+
+.ed-host--embed .ed-tabs[hidden] { display: none; }
+
+.ed-host--embed .ed-pane {
+  min-height: 200px;
+  max-height: 46vh;
+}

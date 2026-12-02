@@ -1,0 +1,863 @@
+/* ============================================================================
+   accounts-detail.css â€” styles for the account-detail panel
+   Every selector is scoped under #panel-fleet so nothing leaks into other
+   tabs. Dark-theme first, flat, no gradients, no glassmorphism.
+   All colours read the app's custom properties with literal fallbacks.
+   ========================================================================== */
+
+#panel-fleet .acd-host {
+  display: block;
+  color: var(--text, #e2e8f0);
+  font-family: var(--font-body, "Inter", "Segoe UI", system-ui, sans-serif);
+  font-size: var(--fs-sm, 13px);
+  line-height: 1.45;
+}
+
+#panel-fleet .acd {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+#panel-fleet .acd *,
+#panel-fleet .acd *::before,
+#panel-fleet .acd *::after {
+  box-sizing: border-box;
+}
+
+/* --------------------------------------------------------------- typography */
+
+#panel-fleet .acd-h2 {
+  margin: 0;
+  font-family: var(--font-head, "Space Grotesk", "Segoe UI", system-ui, sans-serif);
+  font-size: var(--fs-lg, 18px);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--text, #e2e8f0);
+}
+
+#panel-fleet .acd-h3 {
+  margin: 0;
+  font-family: var(--font-head, "Space Grotesk", "Segoe UI", system-ui, sans-serif);
+  font-size: var(--fs-md, 15px);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text, #e2e8f0);
+  overflow-wrap: anywhere;
+}
+
+#panel-fleet .acd-sub {
+  margin: 3px 0 0;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-i {
+  display: block;
+  flex: none;
+}
+
+/* -------------------------------------------------------------------- cards */
+
+#panel-fleet .acd-card {
+  background: var(--bg-elev, var(--surface, #151a21));
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+  padding: var(--pad-card, 20px);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+#panel-fleet .acd-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  min-height: 22px;
+}
+
+#panel-fleet .acd-split {
+  display: grid;
+  grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1040px) {
+  #panel-fleet .acd-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ------------------------------------------------------------------ buttons */
+
+#panel-fleet .acd-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  font: inherit;
+  font-size: var(--fs-xs, 12px);
+  font-weight: 600;
+  color: var(--text, #e2e8f0);
+  background: transparent;
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+  cursor: pointer;
+}
+
+#panel-fleet .acd-btn:hover {
+  border-color: var(--accent, #10b981);
+  color: var(--accent, #10b981);
+}
+
+#panel-fleet .acd-btn:focus-visible,
+#panel-fleet .acd-tile--btn:focus-visible,
+#panel-fleet .acd-acc:focus-visible,
+#panel-fleet .acd-seg__btn:focus-visible,
+#panel-fleet .acd-sort:focus-visible,
+#panel-fleet .acd-search__input:focus-visible {
+  outline: 2px solid var(--accent, #10b981);
+  outline-offset: 1px;
+}
+
+#panel-fleet .acd-btn--retry {
+  flex: none;
+  align-self: center;
+}
+
+/* -------------------------------------------------------------- stat tiles */
+
+#panel-fleet .acd-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 10px;
+}
+
+#panel-fleet .acd-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 13px;
+  text-align: left;
+  background: var(--bg, #0b0f14);
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+  min-height: 94px;
+}
+
+#panel-fleet .acd-tile--btn {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+#panel-fleet .acd-tile--btn:hover {
+  border-color: var(--border-strong, #2a3850);
+}
+
+#panel-fleet .acd-tile.is-active {
+  border-color: var(--accent, #10b981);
+}
+
+#panel-fleet .acd-tile__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-tile__label {
+  font-size: var(--fs-2xs, 11px);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+#panel-fleet .acd-tile__value {
+  font-family: var(--font-head, "Space Grotesk", "Segoe UI", system-ui, sans-serif);
+  font-size: var(--fs-2xl, 26px);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  color: var(--text, #e2e8f0);
+  font-variant-numeric: tabular-nums;
+}
+
+#panel-fleet .acd-tile__cap {
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-tile--ok .acd-tile__head,
+#panel-fleet .acd-stat--ok .acd-stat__label {
+  color: var(--success, var(--ok, #22c55e));
+}
+
+#panel-fleet .acd-tile--warn .acd-tile__head,
+#panel-fleet .acd-stat--warn .acd-stat__label {
+  color: var(--warning, var(--warn, #f59e0b));
+}
+
+#panel-fleet .acd-tile--muted .acd-tile__head {
+  color: var(--text-muted, #94a3b8);
+}
+
+/* ------------------------------------------------------------ status chips */
+
+#panel-fleet .acd-statusline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border, #1e293b);
+}
+
+#panel-fleet .acd-statusline__label {
+  font-size: var(--fs-2xs, 11px);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted, #94a3b8);
+  margin-right: 2px;
+}
+
+#panel-fleet .acd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--r-0, 0);
+  background: var(--bg, #0b0f14);
+  font-size: var(--fs-xs, 12px);
+}
+
+#panel-fleet .acd-chip__k {
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-chip__v {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text, #e2e8f0);
+}
+
+/* ---------------------------------------------------------- account list */
+
+#panel-fleet .acd-acclist {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 560px;
+  overflow-y: auto;
+}
+
+#panel-fleet .acd-acc {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 10px 28px 10px 11px;
+  text-align: left;
+  font: inherit;
+  color: var(--text, #e2e8f0);
+  background: var(--bg, #0b0f14);
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+  cursor: pointer;
+}
+
+#panel-fleet .acd-acc:hover {
+  border-color: var(--border-strong, #2a3850);
+}
+
+#panel-fleet .acd-acc.is-active {
+  border-color: var(--accent, #10b981);
+}
+
+#panel-fleet .acd-acc__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#panel-fleet .acd-acc__email {
+  font-weight: 650;
+  font-size: var(--fs-sm, 13px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#panel-fleet .acd-acc__state {
+  flex: none;
+  font-size: var(--fs-2xs, 11px);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--success, var(--ok, #22c55e));
+}
+
+#panel-fleet .acd-acc__state.is-off {
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-acc__sub {
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-muted, #94a3b8);
+  font-variant-numeric: tabular-nums;
+}
+
+#panel-fleet .acd-acc__chev {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-acc.is-active .acd-acc__chev {
+  color: var(--accent, #10b981);
+}
+
+/* -------------------------------------------------------------- stat row */
+
+#panel-fleet .acd-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(146px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+#panel-fleet .acd-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--bg, #0b0f14);
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+  min-height: 80px;
+}
+
+#panel-fleet .acd-stat__label {
+  font-size: var(--fs-2xs, 11px);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-stat__value {
+  font-family: var(--font-head, "Space Grotesk", "Segoe UI", system-ui, sans-serif);
+  font-size: var(--fs-lg, 18px);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text, #e2e8f0);
+}
+
+#panel-fleet .acd-stat__cap {
+  font-size: var(--fs-2xs, 11px);
+  color: var(--text-muted, #94a3b8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------- table bar + controls */
+
+#panel-fleet .acd-tablebar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+#panel-fleet .acd-seg {
+  display: inline-flex;
+  padding: 2px;
+  background: var(--bg, #0b0f14);
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+}
+
+#panel-fleet .acd-seg__btn {
+  padding: 5px 11px;
+  font: inherit;
+  font-size: var(--fs-xs, 12px);
+  font-weight: 600;
+  color: var(--text-muted, #94a3b8);
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-0, 0);
+  cursor: pointer;
+}
+
+#panel-fleet .acd-seg__btn:hover {
+  color: var(--text, #e2e8f0);
+}
+
+#panel-fleet .acd-seg__btn.is-active {
+  color: var(--text, #e2e8f0);
+  background: var(--bg-elev, var(--surface-3, #1a2029));
+  box-shadow: inset 0 0 0 1px var(--border-strong, #2a3850);
+}
+
+#panel-fleet .acd-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+  min-width: 200px;
+  background: var(--bg, #0b0f14);
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+}
+
+#panel-fleet .acd-search__icon {
+  color: var(--text-muted, #94a3b8);
+  display: flex;
+}
+
+#panel-fleet .acd-search__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 0;
+  font: inherit;
+  font-size: var(--fs-sm, 13px);
+  color: var(--text, #e2e8f0);
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+
+#panel-fleet .acd-search__input::placeholder {
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-search__input::-webkit-search-cancel-button {
+  filter: grayscale(1);
+  opacity: 0.6;
+  cursor: pointer;
+}
+
+/* -------------------------------------------------------------- the table */
+
+#panel-fleet .acd-tablewrap {
+  max-height: 520px;
+  overflow: auto;
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+  background: var(--bg, #0b0f14);
+}
+
+#panel-fleet .acd-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--fs-sm, 13px);
+}
+
+#panel-fleet .acd-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 0;
+  text-align: left;
+  background: var(--bg-elev, var(--surface, #151a21));
+  border-bottom: 1px solid var(--border, #1e293b);
+  white-space: nowrap;
+}
+
+#panel-fleet .acd-table thead th.acd-num {
+  text-align: right;
+}
+
+#panel-fleet .acd-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 9px 12px;
+  font: inherit;
+  font-size: var(--fs-2xs, 11px);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted, #94a3b8);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+#panel-fleet .acd-table thead th.acd-num .acd-sort {
+  justify-content: flex-end;
+}
+
+#panel-fleet .acd-sort:hover {
+  color: var(--text, #e2e8f0);
+}
+
+#panel-fleet .acd-table thead th.is-sorted .acd-sort {
+  color: var(--accent, #10b981);
+}
+
+#panel-fleet .acd-sort__arrow {
+  display: inline-flex;
+  width: 14px;
+}
+
+#panel-fleet .acd-table tbody td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border, #1e293b);
+  vertical-align: middle;
+}
+
+#panel-fleet .acd-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+#panel-fleet .acd-table tbody tr:hover td {
+  background: var(--surface-hover, #1e2530);
+}
+
+#panel-fleet .acd-table td.acd-num,
+#panel-fleet .acd-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#panel-fleet .acd-cell-name {
+  max-width: 340px;
+}
+
+#panel-fleet .acd-sname {
+  display: inline-block;
+  max-width: 100%;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+#panel-fleet .acd-sid {
+  display: block;
+  font-size: var(--fs-2xs, 11px);
+  color: var(--text-dim, var(--text-muted, #94a3b8));
+  font-variant-numeric: tabular-nums;
+}
+
+#panel-fleet .acd-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 6px;
+  font-size: var(--fs-2xs, 11px);
+  font-weight: 600;
+  color: var(--text-muted, #94a3b8);
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--r-0, 0);
+  vertical-align: middle;
+}
+
+#panel-fleet .acd-tag--own {
+  color: var(--warning, var(--warn, #f59e0b));
+  border-color: var(--warning, var(--warn, #f59e0b));
+}
+
+#panel-fleet .acd-tag .acd-i {
+  width: 13px;
+  height: 13px;
+}
+
+#panel-fleet .acd-status {
+  display: inline-block;
+  padding: 2px 7px;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-muted, #94a3b8);
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--r-0, 0);
+  white-space: nowrap;
+}
+
+#panel-fleet .acd-rel {
+  color: var(--text-muted, #94a3b8);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------ capability */
+
+#panel-fleet .acd-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  font-size: var(--fs-xs, 12px);
+  font-weight: 650;
+  border: 1px solid var(--border, #1e293b);
+  border-radius: var(--r-0, 0);
+  white-space: nowrap;
+}
+
+#panel-fleet .acd-badge .acd-i {
+  width: 14px;
+  height: 14px;
+}
+
+#panel-fleet .acd-badge--ok {
+  color: var(--success, var(--ok, #22c55e));
+  border-color: var(--success, var(--ok, #22c55e));
+}
+
+#panel-fleet .acd-badge--warn {
+  color: var(--warning, var(--warn, #f59e0b));
+  border-color: var(--warning, var(--warn, #f59e0b));
+}
+
+#panel-fleet .acd-badge--muted {
+  color: var(--text-muted, #94a3b8);
+  border-color: var(--border-strong, #2a3850);
+}
+
+/* ------------------------------------------------------------------ note */
+
+#panel-fleet .acd-note {
+  margin: 10px 0 0;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-muted, #94a3b8);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------- empty + errors */
+
+#panel-fleet .acd-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 18px;
+  text-align: center;
+  border: 1px dashed var(--border, #1e293b);
+  border-radius: var(--radius, 8px);
+  background: var(--bg, #0b0f14);
+}
+
+#panel-fleet .acd-row--none td {
+  padding: 0;
+  background: transparent !important;
+}
+
+#panel-fleet .acd-row--none .acd-empty {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+#panel-fleet .acd-empty__icon {
+  color: var(--text-muted, #94a3b8);
+  display: flex;
+}
+
+#panel-fleet .acd-empty__title {
+  margin: 0;
+  font-family: var(--font-head, "Space Grotesk", "Segoe UI", system-ui, sans-serif);
+  font-size: var(--fs-base, 14px);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text, #e2e8f0);
+}
+
+#panel-fleet .acd-empty__sub {
+  margin: 0;
+  max-width: 44ch;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-muted, #94a3b8);
+}
+
+#panel-fleet .acd-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 13px 14px;
+  border: 1px solid var(--danger, #ef4444);
+  border-radius: var(--radius, 8px);
+  background: var(--bg, #0b0f14);
+}
+
+#panel-fleet .acd-error__icon {
+  color: var(--danger, #ef4444);
+  display: flex;
+  padding-top: 1px;
+}
+
+#panel-fleet .acd-error__body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+#panel-fleet .acd-error__title {
+  margin: 0;
+  font-family: var(--font-head, "Space Grotesk", "Segoe UI", system-ui, sans-serif);
+  font-size: var(--fs-sm, 13px);
+  font-weight: 700;
+  color: var(--text, #e2e8f0);
+}
+
+#panel-fleet .acd-error__msg {
+  margin: 3px 0 0;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-muted, #94a3b8);
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------- skeleton */
+
+#panel-fleet .acd-sk {
+  display: block;
+  border-radius: var(--r-0, 0);
+  background: var(--border, #1e293b);
+  animation: acd-pulse 1.4s ease-in-out infinite;
+}
+
+#panel-fleet .acd-sk--label { width: 58%; height: 10px; }
+#panel-fleet .acd-sk--value { width: 42%; height: 22px; }
+#panel-fleet .acd-sk--cap   { width: 78%; height: 10px; }
+#panel-fleet .acd-sk--cell  { width: 76%; height: 11px; }
+
+#panel-fleet .acd-tile--skel,
+#panel-fleet .acd-acc--skel {
+  gap: 9px;
+  cursor: default;
+  pointer-events: none;
+}
+
+#panel-fleet .acd-row--skel td {
+  border-bottom: 1px solid var(--border, #1e293b);
+}
+
+#panel-fleet .acd-row--skel:hover td {
+  background: transparent;
+}
+
+@keyframes acd-pulse {
+  0%, 100% { opacity: 0.38; }
+  50%      { opacity: 0.72; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #panel-fleet .acd-sk {
+    animation: none;
+    opacity: 0.45;
+  }
+}
+
+/* ------------------------------------------------------------- scrollbars */
+
+#panel-fleet .acd-tablewrap::-webkit-scrollbar,
+#panel-fleet .acd-acclist::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+#panel-fleet .acd-tablewrap::-webkit-scrollbar-thumb,
+#panel-fleet .acd-acclist::-webkit-scrollbar-thumb {
+  background: var(--border-strong, #2a3850);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+#panel-fleet .acd-tablewrap::-webkit-scrollbar-track,
+#panel-fleet .acd-acclist::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ===========================================================================
+   Per-account activity — what the bot is driving this account through now.
+   Uses the theme's pill: square, mono, uppercase, tone by activity.
+   ========================================================================= */
+
+#panel-fleet .acd-acc__act {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 2px;
+}
+
+#panel-fleet .acd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-0, 0);
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: var(--fs-2xs, 11px);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+#panel-fleet .acd-pill::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 6px currentColor;
+}
+
+#panel-fleet .acd-pill[data-tone="ok"]      { color: #34d399; background: rgba(16, 185, 129, 0.1);  border-color: rgba(16, 185, 129, 0.15); }
+#panel-fleet .acd-pill[data-tone="info"]    { color: #22d3ee; background: rgba(6, 182, 212, 0.1);   border-color: rgba(6, 182, 212, 0.15); }
+#panel-fleet .acd-pill[data-tone="warn"]    { color: #fbbf24; background: rgba(245, 158, 11, 0.1);  border-color: rgba(245, 158, 11, 0.15); }
+#panel-fleet .acd-pill[data-tone="danger"]  { color: #f87171; background: rgba(239, 68, 68, 0.1);   border-color: rgba(239, 68, 68, 0.15); }
+#panel-fleet .acd-pill[data-tone="muted"]   { color: #8b98a8; background: rgba(255, 255, 255, 0.03);border-color: rgba(255, 255, 255, 0.06); }
+
+#panel-fleet .acd-acc__act-detail {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: var(--fs-xs, 12px);
+  color: var(--text-dim, #9aa7b4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#panel-fleet .acd-acc__act-stale {
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: var(--fs-2xs, 11px);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #fbbf24;
+}
+
+/* Hit targets (UX fix 10): nothing clickable under 32px. */
+#panel-fleet .acd-btn,
+#panel-fleet .acd-seg__btn,
+#panel-fleet .acd-sort {
+  min-height: 32px;
+}
+
+/* A focus ring that survives accent-coloured surfaces (UX fix 10). */
+#panel-fleet .acd-btn:focus-visible,
+#panel-fleet .acd-tile--btn:focus-visible,
+#panel-fleet .acd-acc:focus-visible,
+#panel-fleet .acd-seg__btn:focus-visible,
+#panel-fleet .acd-sort:focus-visible,
+#panel-fleet .acd-search__input:focus-visible {
+  outline: 2px solid var(--acc, #10b981);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--bg, #05080a);
+}
