@@ -376,13 +376,62 @@ VERIFY_STATUS_NOTE = {
 # How long before the same guild may be swept again after an attempt that did
 # not settle it. Without this the sweep would retry the same 35 servers every
 # 8-second tick forever — busier than idling, but just as useless.
-CENSUS_RETRY_AFTER_SEC = 1800.0          # 30 minutes
+#
+# Was 1800 (30 min), which the owner saw on the worker panel as "waiting out
+# the 30-minute retry cooldown" and rightly called far too long: an account
+# that is nowhere near the guild cap should not be parked for half an hour.
+# 2 minutes is the cap they asked for. The sweep is still paced by
+# CENSUS_SWEEP_PACE_SEC between batches and bounded by the per-guild defer
+# budget, so the shorter window means "retry sooner", not "retry in a loop" —
+# and settled guilds (CENSUS_SETTLED_STATUSES) are never re-picked at all.
+# Override with BOT_CENSUS_RETRY_SEC if a key pool needs it stretched again.
+try:
+    CENSUS_RETRY_AFTER_SEC = max(
+        30.0, float(os.getenv('BOT_CENSUS_RETRY_SEC') or 120.0))
+except (TypeError, ValueError):
+    CENSUS_RETRY_AFTER_SEC = 120.0       # 2 minutes
 # Minimum gap between fallback batches. The queue path is paced naturally by the
 # extension's join rate; the census list is sitting there in full, so without a
 # gate the sweep would fire a new batch of `verify_tabs` AI verifications the
 # instant the previous one returned. On a free-tier Gemini key that is exactly
 # how the per-minute quota gets burnt (the 429s already visible in the log).
 CENSUS_SWEEP_PACE_SEC = 20.0
+# How soon to re-attempt a census that FAILED, as opposed to one that ran. Short
+# enough that a transient token read does not cost a full interval of stale
+# numbers, long enough that a census which cannot run never becomes a hot loop.
+CENSUS_RETRY_GAP_SEC = 45.0
+# How many genuine verification attempts one guild gets before the sweep stops
+# picking it. Without a cap a gate that never completes is retried every
+# cooldown for ever: UXUY was swept 380 times in a single day on one account,
+# on a server whose own rules post says verification happens in a channel that
+# account cannot even see. Override with BOT_GATE_ATTEMPT_MAX.
+try:
+    GATE_ATTEMPT_MAX = max(1, int(os.getenv('BOT_GATE_ATTEMPT_MAX') or 4))
+except (TypeError, ValueError):
+    GATE_ATTEMPT_MAX = 4
+# How long to back a server off when the attempt ended on a MODEL QUOTA WALL
+# rather than on the gate itself. Google's daily limits do not reset until
+# midnight Pacific, so a 2-minute retry cannot succeed and only spends the
+# fallback reader. Override with BOT_CENSUS_QUOTA_RETRY_SEC.
+try:
+    CENSUS_QUOTA_RETRY_SEC = max(
+        120.0, float(os.getenv('BOT_CENSUS_QUOTA_RETRY_SEC') or 900.0))
+except (TypeError, ValueError):
+    CENSUS_QUOTA_RETRY_SEC = 900.0       # 15 minutes
+# How long a worker may report NOTHING before it is treated as wedged.
+#
+# This replaces a flat 40-minute ceiling on each account attempt. That ceiling
+# was a stopwatch, and the thing it was timing — the keepalive loop — is meant
+# to run until the account reaches its server goal, so it never returned inside
+# 40 minutes on a healthy run. Every run died at the 40-minute mark regardless
+# of how well it was doing. A stall is the real failure, and _activity /
+# _heartbeat bump the heartbeat on every phase change and at least every 20s
+# inside the tick, so silence for this long means genuinely stuck.
+try:
+    ACCOUNT_STALL_SEC = max(
+        120.0, float(os.getenv('BOT_ACCOUNT_STALL_SEC') or 1200.0))
+except (TypeError, ValueError):
+    ACCOUNT_STALL_SEC = 1200.0           # 20 minutes without a single heartbeat
 
 
 def _pick_census_candidates(rows, status_of, handled, defer_counts, max_defers,
@@ -1446,14 +1495,42 @@ def next_gemini_model() -> str:
 # ones are spent.
 GEMINI_OCR_MODELS = ('gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.7-flash',
                      'gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash',
-                     'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite')
+                     # EXTRA RUNGS, ADDED ON EVIDENCE.
+                     #
+                     # Google enforces the free tier PER MODEL, not per project
+                     # across models — so every model NOT in this tuple is a
+                     # daily budget going unused. With the eight original rungs
+                     # spent, captcha reading stopped entirely even though the
+                     # account still had quota elsewhere.
+                     #
+                     # These four were probed directly with a real image
+                     # request on this project's own key, at a moment when the
+                     # rungs above were returning 429: each answered 200 and
+                     # accepted image input. (gemini-4-argon is 404 "no longer
+                     # available to new users"; 4-carbon, 4-neon and the omni
+                     # flashes exist but were already spent, so they are left
+                     # out rather than added as dead weight.)
+                     'gemini-4-hydrogen',
+                     'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite-preview',
+                     'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite',
+                     # An ALIAS, deliberately last: it resolves to whichever
+                     # model Google currently calls flash-lite, which may be a
+                     # rung above and therefore share that rung's spent budget.
+                     # Useful as a final roll of the dice, useless earlier.
+                     'gemini-flash-lite-latest')
 
 # The Vision-Agent (which CONTROL to press) is a first-past-the-post decision, not a vote, so
 # it only ever launches a couple of these — but drawing them from the same wide pool means a
 # project whose flash quota is gone can still make decisions on a model whose quota is not.
 GEMINI_VISION_AGENT_MODELS = ('gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-2.5-flash',
                               'gemini-3.7-flash', 'gemini-3-flash-preview',
-                              'gemini-2.5-flash-lite', 'gemini-3.5-flash-lite')
+                              'gemini-2.5-flash-lite', 'gemini-3.5-flash-lite',
+                              # Same evidence as GEMINI_OCR_MODELS: these were
+                              # answering 200 while the rungs above returned
+                              # 429, so they are real added capacity for the
+                              # decision calls too.
+                              'gemini-4-hydrogen', 'gemini-3.1-flash-lite',
+                              'gemini-3.1-flash-lite-preview')
 
 # ── OPTION-4 captcha key/model POLICY ────────────────────────────────────────────────────
 # PAID key (.env GEMINI_API_KEY) is PRIMARY: walk the PAID_MODELS ladder on it, advancing ONE rung
@@ -2615,6 +2692,29 @@ def _ensure_profile_dev_mode(user_data_dir: str, ext_paths: list) -> None:
         'autofill.credit_card_enabled': False,
         'autofill.profile_enabled': False,
         'signin.allowed': False,
+        # ── "Open Discord?" — the dialog that cannot be clicked ──────────────
+        #
+        # A one-time login link lands on /login/one-time and Discord tries to
+        # hand the session to the DESKTOP app over the discord:// scheme.
+        # Chrome answers with its own external-protocol dialog — "https://
+        # discord.com wants to open this application" with Open Discord /
+        # Cancel. It is browser UI, not page content: there is no DOM node, no
+        # frame and no CDP dialog event, so neither Playwright nor the
+        # extension can press Cancel. It blocks the tab until a human does.
+        #
+        # Chrome has a per-profile answer for exactly this. An entry in
+        # protocol_handler.excluded_schemes means "this profile has already
+        # declined that scheme", which is the state Chrome stores when a user
+        # ticks nothing and presses Cancel — so the launch is refused silently
+        # and the dialog never appears again. Setting it up front is the same
+        # outcome as pressing Cancel every time, decided before the race
+        # starts rather than after.
+        #
+        # The page still renders its "Continue in Browser" fallback, which
+        # _clear_login_interstitials presses, and the web session is what we
+        # wanted all along.
+        'protocol_handler.excluded_schemes.discord': True,
+        'protocol_handler.excluded_schemes.discordapp': True,
     }
 
     def _set_path(root: dict, dotted: str, value) -> bool:
@@ -3350,6 +3450,17 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_account_guilds_email
                 ON account_guilds(email)
         ''')
+        # The dashboard's run-scoped counters group server_joins by email and
+        # status with a `joined_at >= <run start>` filter, several times per
+        # 3-second poll. Without this that is a full scan of the whole table —
+        # already 3135 rows and growing with every outcome the bot records, so
+        # it is the one dashboard cost that rises over time rather than staying
+        # flat. Covering (email, joined_at) lets the filter and the grouping
+        # both come off the index.
+        cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_server_joins_email_at
+                ON server_joins(email, joined_at)
+        ''')
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS join_results (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3640,9 +3751,69 @@ class DatabaseManager:
     def is_account_done(self, email: str) -> bool:
         return bool(self.get_account_state(email).get('done'))
 
+    def get_census_can_post(self, email: str, guild_id: str) -> bool:
+        """Can this account post in that guild, per the last census?
+
+        Used when deciding whether a gate that will not budge is worth retrying:
+        if the account already has a voice there, verifying it buys nothing.
+        """
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            try:
+                r = conn.execute(
+                    'SELECT can_post FROM account_guilds WHERE email = ? AND guild_id = ?',
+                    (email, str(guild_id or ''))).fetchone()
+            finally:
+                conn.close()
+            return bool(r and r[0])
+        except Exception:
+            return False
+
+    def get_census_server_count(self, email: str) -> int:
+        """How many servers the account is in RIGHT NOW, from Discord's own
+        guild list. -1 when this account has never been censused.
+
+        account_guilds is rebuilt from /users/@me/guilds and its refresh
+        DELETEs guilds the account is no longer in, so unlike the join log this
+        number goes DOWN on a leave or a kick.
+        """
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            try:
+                n = conn.execute('SELECT COUNT(*) FROM account_guilds WHERE email = ?',
+                                 (email,)).fetchone()[0]
+            finally:
+                conn.close()
+            n = int(n or 0)
+            return n if n > 0 else -1
+        except Exception:
+            return -1
+
+    def get_effective_server_count(self, email: str) -> int:
+        """The count the ENOUGH_SERVERS goal is judged on.
+
+        THE JOIN LOG OVER-COUNTS. get_joined_count sums the STICKY is_member
+        flag, which by design only ever goes 0 → 1 — so a server the account
+        was kicked from, or left, still counts years later. Observed live:
+        account-a was declared "ENOUGH SERVERS REACHED — 102 / 100 target"
+        and retired while Discord's own guild list put it in 82. Eighteen
+        servers short of the goal, with the account marked done and taken out
+        of the fleet.
+
+        The census is the number the owner is actually looking at (it is what
+        the WORKERS panel shows) and it is the one that can fall, so judge the
+        goal on it whenever it exists. The join log stays as the fallback for
+        an account that has never been censused — on strategies 1-5 nothing
+        writes the census, and there the sticky count is still better than
+        nothing.
+        """
+        n = self.get_census_server_count(email)
+        return n if n > 0 else self.get_joined_count(email)
+
     def get_joined_count(self, email: str) -> int:
-        """REAL number of servers this account is actually IN — the source of
-        truth for the 100-server 'enough' threshold + the stats page.
+        """How many servers this account has EVER been in — the join log's own
+        sticky tally. See get_effective_server_count for why the goal is NOT
+        judged on this: it never decreases, so kicks and leaves inflate it.
 
         Counts the STICKY is_member flag, not just the current status. Testing
         `status IN ('joined','already_joined')` alone under-counted badly,
@@ -4067,6 +4238,62 @@ class DatabaseManager:
         except Exception as e:
             logger.warning(f'⚠️ Could not save guild census for {email}: {str(e)[:90]}')
             return 0
+
+    def touch_account_guild(self, email: str, guild_id: str, guild_name: str = '',
+                            join_status=None, can_post=None) -> bool:
+        """Update ONE census row the instant something about it changes.
+
+        Every number on the desktop WORKERS panel — SERVERS, CAN POST, NEEDS
+        VERIFY and JOINED THIS RUN — is derived from account_guilds, and until
+        now the ONLY thing that wrote that table was the full census, which
+        runs about every five minutes. So a server verified at 00:31:26 moved
+        nothing on screen until the next census, up to five minutes later, and
+        the panel looked frozen while the bot was plainly working.
+
+        Deliberately one row and only the fields that actually changed:
+          • it runs at a moment the bot was already writing to sqlite, so it
+            adds no polling, no timer and no extra browser work;
+          • it is a single indexed UPSERT on the (email, guild_id) primary key,
+            not a table scan, so cost does not grow with the fleet;
+          • INSERT OR IGNORE first, so a guild the census has not met yet
+            appears immediately — first_seen defaults to CURRENT_TIMESTAMP
+            (UTC, the same clock bot_control.started_at uses), which is what
+            lets JOINED THIS RUN move in real time.
+
+        The five-minute census stays the authority on everything else
+        (member counts, permissions, and removing guilds the account has left),
+        so this can only ever be a little ahead of it, never in conflict.
+        """
+        gid = str(guild_id or '').strip()
+        if not email or not gid or gid == 'null':
+            return False
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            cur = conn.cursor()
+            cur.execute(
+                'INSERT OR IGNORE INTO account_guilds '
+                '(email, guild_id, guild_name, can_post, join_status, updated_at) '
+                "VALUES (?,?,?,0,'',CURRENT_TIMESTAMP)",
+                (email, gid, guild_name or ''))
+            sets, args = ['updated_at = CURRENT_TIMESTAMP'], []
+            if guild_name:
+                sets.append('guild_name = ?')
+                args.append(guild_name)
+            if join_status is not None:
+                sets.append('join_status = ?')
+                args.append(str(join_status))
+            if can_post is not None:
+                sets.append('can_post = ?')
+                args.append(1 if can_post else 0)
+            args += [email, gid]
+            cur.execute('UPDATE account_guilds SET ' + ', '.join(sets)
+                        + ' WHERE email = ? AND guild_id = ?', args)
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            logger.debug(f'touch_account_guild failed: {str(e)[:80]}')
+            return False
 
     def get_account_guild_stats(self, email: str) -> dict:
         """Per-account summary: totals, how many the account can actually post
@@ -9151,7 +9378,24 @@ class GMXHandler:
     _TASK_SUBJECT_RE = {
         'verify_email':    r'verify .*email address.*discord|verify email address for discord',
         'verify_location': r'verify .*login.*(new location|new device)|new login location',
-        'reset':           r'reset your (discord )?password|account disabled.*suspicious|suspicious activity',
+        # 'log in to discord' is NOT a password email, and it is deliberately
+        # accepted here. Discord mails a one-click LOGIN LINK ("Click the link
+        # below to log in to your Discord account. This link is valid for 10
+        # minutes.") and that link signs the account in WITHOUT changing
+        # anything. It is strictly better than a reset: no new password to
+        # store, no accounts.json rewrite, and nothing that can be refused by
+        # Discord's reset rate limit — which is the very error the Bomba panel
+        # keeps reporting. The body handler below prefers it when the inbox has
+        # one, and falls back to Reset Password when it does not.
+        # The real subject, read off the owner's GMX inbox, is
+        # "Your Discord Login Link has Arrived!" — NOT "Log in to Discord",
+        # which is only the button text inside the body. Matching the button
+        # text here selected nothing, so the email was filtered out before it
+        # was ever opened. Both are listed: the subject is what the row filter
+        # sees, the button text is what the body handler clicks.
+        'reset':           r'reset your (discord )?password|account disabled.*suspicious'
+                           r'|suspicious activity'
+                           r'|discord login link|login link has arrived|log ?in to discord',
         # legacy alias: bare 'verify' = either verify flavour
         'verify':          r'verify .*(email address|login).*|new login location',
     }
@@ -9682,7 +9926,58 @@ class GMXHandler:
         and use BOTH raw-JS (every frame) AND native Playwright locators (which pierce GMX's OPEN
         shadow DOM and open the reset tab via a trusted click that a raw a.click() can't)."""
         import re as _re
-        logger.info('🔗 Looking for "Reset Password" button...')
+        # THE LOGIN LINK FIRST, IF DISCORD SENT ONE.
+        #
+        # Its button reads "Log In to Discord" and it signs the account straight
+        # in — no password changed, nothing written to accounts.json, and no
+        # exposure to Discord's reset rate limit. Resetting is the fallback,
+        # not the goal: the goal is a logged-in session.
+        #
+        # Checked before the reset link because an inbox can hold both (a login
+        # attempt mails one, "Forgot your password?" mails the other) and the
+        # reset link is the more destructive of the two.
+        self._login_link_used = False
+        # Raw: the JS holds \s, \/ and \? — none of them are Python escapes, and
+        # without the r they raise a SyntaxWarning on every import.
+        _login_js = r'''
+          (() => {
+            const links = Array.from(document.querySelectorAll('a'));
+            const hit = links.find(a => /log\s*in to discord/i.test((a.textContent||'').trim()))
+                     || links.find(a => a.href && /\/login\?token=|authorize-ip|login-link/i.test(a.href));
+            if (!hit) return { success: false };
+            hit.scrollIntoView({ block: 'center' });
+            hit.click();
+            return { success: true, href: hit.href || '' };
+          })();
+        '''
+        _login_pat = _re.compile(r'log\s*in to discord', _re.I)
+        for _frame in page.frames:
+            try:
+                _r = await _frame.evaluate(_login_js)
+            except Exception:
+                continue
+            if _r and _r.get('success'):
+                self._login_link_used = True
+                logger.info(f'🔓 Clicked "Log In to Discord" — signing in with Discord\'s '
+                            f'own login link instead of resetting the password '
+                            f'({str(_r.get("href", ""))[:60]})')
+                return True
+        for _frame in page.frames:
+            for _mk in (lambda f: f.get_by_role('link', name=_login_pat),
+                        lambda f: f.get_by_text(_login_pat)):
+                try:
+                    _loc = _mk(_frame).first
+                    if await _loc.count() > 0:
+                        await _loc.scroll_into_view_if_needed(timeout=1500)
+                        await _loc.click(timeout=2500)
+                        self._login_link_used = True
+                        logger.info('🔓 Clicked "Log In to Discord" (native) — signing in '
+                                    'with Discord\'s own login link instead of resetting')
+                        return True
+                except Exception:
+                    continue
+
+        logger.info('🔗 No login link in this email — looking for "Reset Password"...')
         js_click = '''
           (() => {
             const links = Array.from(document.querySelectorAll('a'));
@@ -9766,6 +10061,32 @@ class GMXHandler:
                     if 'discord.com' in url and ('/reset' in url or 'authorize' in url):
                         reset_page = page
                         break
+                    # THE LOGIN LINK DOES NOT LAND ON /reset — AND THAT IS THE POINT.
+                    #
+                    # When the email carried "Log In to Discord" we deliberately took
+                    # it instead of the reset link, because it signs the account in
+                    # without changing the password. It lands on /login/one-time, and
+                    # then (once "Continue in Browser" is pressed) on /channels/.
+                    # Neither matches the test above, so this loop ran its full 45s,
+                    # reported "Discord reset page not found in open tabs", and the
+                    # caller threw the attempt away and started the whole GMX flow
+                    # again — requesting ANOTHER login link each time.
+                    #
+                    # Measured on the owner's run, 06:13-06:15: four sign-ins in two
+                    # minutes, each one successful and each one discarded.
+                    #
+                    #   06:13:36  Clicked "Log In to Discord" … instead of resetting
+                    #   06:13:46  clicked "Continue in Browser" — finishing the sign-in
+                    #   06:14:22  ❌ Discord reset page not found in open tabs
+                    #   06:14:23  [Method 1, attempt 2/3] Trying normal code GMX reset…
+                    #
+                    # That loop also spends Discord's login-link rate limit, which is
+                    # the same budget the password reset draws on.
+                    if (getattr(self, '_login_link_used', False)
+                            and 'discord.com' in url
+                            and ('/login/one-time' in url or '/channels/' in url)):
+                        reset_page = page
+                        break
                     # Weaker, and strictly a last resort: a Discord tab showing a
                     # password form. A Discord LOGIN tab is nearly always open as well
                     # and it has a password field too, so it must be excluded by name —
@@ -9797,6 +10118,108 @@ class GMXHandler:
                 logger.error('❌ Discord reset page not found in open tabs')
                 return False
 
+            # The login link lands on the APP, not on a reset form. That is the
+            # whole point of taking it, so stop here rather than hunting for a
+            # password field that will never exist.
+            if getattr(self, '_login_link_used', False) or 'channels/' in (reset_page.url or ''):
+                # ONE MORE CLICK: "CONTINUE IN BROWSER".
+                #
+                # The link lands on /login/one-time?token=… and Discord puts an
+                # interstitial in the way — "We couldn't find the Discord app on
+                # your device, but you can log in using the web version" with a
+                # single Continue in Browser button. It is looking for the
+                # DESKTOP app, which this machine does not have, so the page
+                # waits there for ever and the session is never established.
+                # The owner caught it sitting on exactly that screen.
+                #
+                # Poll rather than sleep: it is usually there within a second,
+                # and on a session that went straight through there is nothing
+                # to click and this costs one evaluate.
+                # "OPEN DISCORD?" — PREVENTED, NOT CLICKED.
+                #
+                # Before the interstitial renders, the page tries to hand the
+                # login off to the DESKTOP app via the discord:// scheme, and
+                # Chrome answers that with its own "Open Discord? … Open
+                # Discord / Cancel" dialog. The owner's instruction is to press
+                # Cancel, and the honest engineering answer is that we cannot:
+                # it is painted by the browser, not by the page, so there is no
+                # DOM node for Playwright or CDP to click.
+                #
+                # What we CAN do is stop the page asking. Every route to a
+                # custom scheme is neutered here — a hidden iframe (what
+                # Discord actually uses), window.open, and an anchor with a
+                # discord: href. With nothing to launch, Chrome never raises
+                # the dialog, which is the same outcome as Cancel and does not
+                # depend on winning a race against a modal.
+                try:
+                    _NO_PROTO = r'''() => {
+                        if (window.__noProtoLaunch) return;
+                        window.__noProtoLaunch = true;
+                        const bad = (u) => typeof u === 'string'
+                            && /^(discord|discordapp):/i.test(u.trim());
+                        const ow = window.open;
+                        window.open = function (u, ...rest) {
+                            if (bad(u)) return null;
+                            return ow.call(window, u, ...rest);
+                        };
+                        const strip = (n) => {
+                            try {
+                                if (n.nodeType !== 1) return;
+                                if (n.tagName === 'IFRAME' && bad(n.getAttribute('src'))) {
+                                    n.remove(); return;
+                                }
+                                if (n.tagName === 'A' && bad(n.getAttribute('href'))) {
+                                    n.removeAttribute('href');
+                                }
+                            } catch (e) {}
+                        };
+                        try {
+                            new MutationObserver((ms) => {
+                                for (const m of ms) for (const n of m.addedNodes) strip(n);
+                            }).observe(document.documentElement,
+                                       { childList: true, subtree: true });
+                            document.querySelectorAll('iframe, a').forEach(strip);
+                        } catch (e) {}
+                    }'''
+                    await reset_page.add_init_script(_NO_PROTO)
+                    await reset_page.evaluate(_NO_PROTO)
+                except Exception as _pe:
+                    logger.debug(f'protocol-launch block skipped: {str(_pe)[:70]}')
+
+                _one_time_deadline = time.time() + 20
+                while time.time() < _one_time_deadline:
+                    _u = reset_page.url or ''
+                    if 'channels/' in _u:
+                        break
+                    try:
+                        _hit = await reset_page.evaluate(r'''() => {
+                            const want = /continue in browser|open in browser|use the web/i;
+                            for (const b of document.querySelectorAll(
+                                    'button, a, [role="button"]')) {
+                                const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
+                                if (!want.test(t)) continue;
+                                const r = b.getBoundingClientRect();
+                                if (r.width < 8 || r.height < 8) continue;
+                                b.click();
+                                return t.slice(0, 40);
+                            }
+                            return '';
+                        }''')
+                    except Exception:
+                        _hit = ''
+                    if _hit:
+                        logger.info(f'🔓 [Resume] clicked "{_hit}" on Discord\'s '
+                                    f'one-time-login interstitial')
+                        # It navigates into the app; give it that, then stop.
+                        try:
+                            await reset_page.wait_for_url('**/channels/**', timeout=15000)
+                        except Exception:
+                            pass
+                        break
+                    await asyncio.sleep(0.4)
+                logger.info(f'✅ Signed in via Discord\'s login link — no password change '
+                            f'needed ({(reset_page.url or "")[:60]})')
+                return True
             logger.info(f'✅ Found Discord reset page: {reset_page.url[:60]}')
             await reset_page.bring_to_front()
             await asyncio.sleep(3)
@@ -9847,34 +10270,98 @@ class GMXHandler:
 
             await asyncio.sleep(0.3)
 
-            # Click the "Change Password" / submit button (try several ways)
+            # CLICKING IS NOT SUBMITTING, AND THE OLD CODE COULD NOT TELL.
+            #
+            # It called btn.click(), logged "Submitted new password" because the
+            # call did not raise, and moved on. Playwright reports success for a
+            # click that lands on a button React has not wired up yet, so on the
+            # owner's run the password sat typed into the form with the button
+            # never pressed -- the screenshot is Discord's "Change Your Password"
+            # page, field full, nothing happening, and the log claiming it had
+            # been submitted a minute earlier.
+            #
+            # So: wait for the control to be genuinely enabled, press it, and
+            # then CHECK whether the page reacted. A real submit changes
+            # something within a couple of seconds -- the URL moves, the button
+            # goes disabled/busy, the form disappears, or Discord prints an
+            # error. If none of that happens the click did not take, and the
+            # answer is to press it again rather than to wait sixty seconds for
+            # a redirect that was never coming.
+            async def _reset_form_state():
+                """What the reset form looks like right now."""
+                try:
+                    return await reset_page.evaluate(r'''() => {
+                        const btn = document.querySelector('button[type="submit"]')
+                            || [...document.querySelectorAll('button, [role="button"]')]
+                                 .find(b => /change password|submit|save/i
+                                            .test((b.textContent || '').trim()));
+                        const pw = document.querySelector('input[type="password"]');
+                        const t = (document.body.innerText || '').toLowerCase();
+                        return {
+                            url: location.href,
+                            hasForm: !!pw,
+                            hasBtn: !!btn,
+                            busy: !!btn && (btn.disabled
+                                   || btn.getAttribute('aria-disabled') === 'true'
+                                   || /loading|wait/i.test(btn.className || '')),
+                            error: /too many|rate limit|invalid|expired|try again/.test(t),
+                        };
+                    }''') or {}
+                except Exception:
+                    return {}
+
             submitted = False
-            for _sel in ('button[type="submit"]',):
-                btn = await reset_page.query_selector(_sel)
-                if btn:
-                    try:
-                        await btn.click()
-                        submitted = True
-                        logger.info('✅ Submitted new password')
+            for _attempt in range(3):
+                # The button exists from first paint but is inert until React
+                # has validated the field. Give it up to 4s to come alive.
+                for _ in range(20):
+                    _st = await _reset_form_state()
+                    if _st.get('hasBtn') and not _st.get('busy'):
                         break
-                    except Exception:
-                        pass
+                    await asyncio.sleep(0.2)
+                _before = await _reset_form_state()
+                try:
+                    _btn = await reset_page.query_selector('button[type="submit"]')
+                    if _btn:
+                        await _btn.click(timeout=4000)
+                    else:
+                        await reset_page.evaluate('''() => {
+                            const btns = document.querySelectorAll('button, [role="button"]');
+                            for (const b of btns) {
+                                const t = (b.textContent || '').trim().toLowerCase();
+                                if (t.includes('change password') || t === 'submit' || t === 'save') { b.click(); return true; }
+                            }
+                            return false;
+                        }''')
+                except Exception as _ce:
+                    logger.debug(f'reset submit click raised: {str(_ce)[:70]}')
+                # Did anything move?
+                for _ in range(10):
+                    await asyncio.sleep(0.3)
+                    _after = await _reset_form_state()
+                    if (not _after
+                            or _after.get('url') != _before.get('url')
+                            or _after.get('busy')
+                            or not _after.get('hasForm')
+                            or _after.get('error')):
+                        submitted = True
+                        break
+                if submitted:
+                    logger.info(f'✅ Submitted new password (the form reacted on '
+                                f'attempt {_attempt + 1})')
+                    break
+                logger.warning(f'⚠️ The Change Password button was pressed but nothing '
+                               f'on the page changed — pressing it again '
+                               f'({_attempt + 1}/3)')
+                # Enter is a second route into the same submit handler.
+                try:
+                    await reset_page.keyboard.press('Enter')
+                except Exception:
+                    pass
             if not submitted:
-                # Find a button whose text is "Change Password"
-                clicked = await reset_page.evaluate('''() => {
-                    const btns = document.querySelectorAll('button, [role="button"]');
-                    for (const b of btns) {
-                        const t = (b.textContent || '').trim().toLowerCase();
-                        if (t.includes('change password') || t === 'submit' || t === 'save') { b.click(); return true; }
-                    }
-                    return false;
-                }''')
-                if clicked:
-                    submitted = True
-                    logger.info('✅ Submitted via "Change Password" button text')
-            if not submitted:
-                await reset_page.keyboard.press('Enter')
-                logger.info('✅ Submitted via Enter key')
+                logger.error('❌ Discord\'s reset form would not submit — the new '
+                             'password was typed but never accepted')
+                return False
 
             await asyncio.sleep(3)
 
@@ -9935,16 +10422,35 @@ class GMXHandler:
                 except Exception:
                     pass
 
-            # Timeout — check final URL
+            # STILL ON THE RESET PAGE IS A FAILURE, NOT A SUCCESS.
+            #
+            # This used to end with `if 'discord.com' in reset_page.url: return
+            # True` — and discord.com is in the RESET page's own URL, so a reset
+            # that never happened reported success. The damage was not just a
+            # wrong log line: the caller writes the new password into
+            # accounts.json and then logs in with it, so the file ended up
+            # holding a password Discord had never been told about, and the
+            # account could no longer sign in at all. The bare `return True`
+            # underneath did the same for every other case.
+            #
+            # The loop above returns True on each of the three real outcomes
+            # (the app loaded, Discord asked for a fresh sign-in, or the account
+            # is disabled). Reaching here means none of them happened in 60s.
             try:
-                if 'discord.com' in reset_page.url:
-                    logger.info(f'✅ Password reset complete (final URL: {reset_page.url[:60]})')
-                    return True
+                _final = reset_page.url or ''
             except Exception:
-                pass
-
-            logger.warning('⚠️ Password reset may have succeeded but Discord did not redirect')
-            return True
+                _final = ''
+            if '/reset' in _final or 'token=' in _final:
+                logger.error(
+                    f'❌ Password reset did NOT complete — still on Discord\'s reset '
+                    f'page after 60s ({_final[:70]}). The new password was typed but '
+                    f'never accepted, so it is NOT being saved.')
+                return False
+            logger.warning(
+                f'⚠️ Password reset did not confirm within 60s and the page is no '
+                f'longer the reset form ({_final[:70]}) — treating it as failed rather '
+                f'than saving a password Discord may not have')
+            return False
 
         except Exception as e:
             logger.error(f'❌ Discord reset page error: {type(e).__name__}: {str(e)[:200]}')
@@ -10374,9 +10880,18 @@ class GMXHandler:
         trigger_time: epoch captured before the reset email was requested (freshness guard)."""
         new_password = account.discord_password + ".A2026"
 
+        # Cleared per call: the email handler sets it when it took Discord's
+        # one-click login link instead of the reset link, and in that case the
+        # password is UNCHANGED and must not be rewritten.
+        self._login_link_used = False
+
         # Use the unified verify_email with task_type='reset' (normal code → browser-use → puter vision)
         logger.info(f'🔑 Starting password reset flow for {account.email}...')
         result = await self.verify_email(context, account, task_type='reset', trigger_time=trigger_time)
+        if result and getattr(self, '_login_link_used', False):
+            logger.info(f'✅ {account.email} is signed in via Discord\'s login link — the '
+                        f'password was not changed, so accounts.json is left alone')
+            return account.discord_password
         if result:
             # Update accounts.json with new password — OFF the event loop (to_thread)
             # so the blocking read-modify-write can't freeze the other workers.
@@ -10832,6 +11347,34 @@ class GMXHandler:
                 await asyncio.sleep(1)
 
         logger.info('ℹ️ Inbox readiness probe finished — continuing (finder will poll)')
+
+    # ── Why the verify tabs never pull themselves to the front ──────────────
+    #
+    # _VERIFY_TAB_FRONT_NOTE. The window holds two Discord tabs: the one the
+    # bomba extension joins on, and this bot's verification tab. Only ONE can be
+    # in front, and whichever it is gets Chrome's full layout and paint
+    # attention — a background tab gets deferred rendering, which is why the
+    # join flow loses the + button and the invite dialog and reports
+    # "Create Your Server dialog did not open".
+    #
+    # The extension selects its own tab before each join (chrome.tabs.update
+    # with active:true, in joinOneServer). The bot used to undo that from two
+    # places, both purely cosmetic — "keeps the window tidy" after closing a
+    # captcha image, and "make sure Discord is the tab in front again" after a
+    # gate — and the bot runs them far more often than a join happens, so the
+    # verify tab won essentially always. The owner's report, three times over:
+    # "u should click on the first tab instead of second tab so the joining
+    # servers begins".
+    #
+    # Nothing is lost by stopping. bring_to_front() changes which tab a HUMAN
+    # sees; Playwright drives a page over CDP whether or not it is the selected
+    # tab, so verification is unaffected. The join tab, which drives Discord's
+    # real UI through synthesised input, is the one that genuinely needs to be
+    # in front — so it gets it.
+    #
+    # Deliberately NOT removed: the bring_to_front in the password-reset flow.
+    # That one is on a page the operator may have to look at, and no join is in
+    # flight while a reset is running.
 
     async def _activate_dom(self, page: Page):
         """Safely activate DOM - focus page and trigger gentle mouse movement only."""
@@ -15336,6 +15879,12 @@ class DiscordBot:
         caller can tell the two apart. "OCR returned nothing useful" hiding a wall of
         429s is exactly what made this impossible to diagnose from the log.
         """
+        # LIVENESS — see the matching beat in _ai_vision_json. Reading a captcha
+        # is the single slowest thing a worker does: up to eight attempts, each
+        # collecting three AGREEING readings, each waiting on a key pool that
+        # may be entirely in cooldown. The beat keeps updated_at honest while
+        # that runs, so "no activity" means stuck rather than merely busy.
+        self._heartbeat()
         self._last_ocr_quota_wall = False
         self._last_ocr_quota_day_wall = False
         self._last_ocr_quota_reason = ''
@@ -15481,6 +16030,13 @@ class DiscordBot:
         _deadline = time.monotonic() + max(float(timeout),
                                            float(self._OCR_SEQ_DEADLINE_SEC))
         for _k, _m in seq:
+            # Beat PER READING, not once on entry. One captcha read is a whole
+            # rotation — up to three agreeing readings, each a separate request,
+            # each possibly waiting out a cooling key. Measured live: a single
+            # Wick read on "Terminal (Formerly Padre)" ran 23:54:02 → 23:56:17,
+            # 134 seconds inside this one call, which is precisely the "NO
+            # ACTIVITY FOR 2M" the owner saw. An entry beat cannot cover that.
+            self._heartbeat()
             _left = _deadline - time.monotonic()
             if _left <= 2.0:
                 logger.info(f'🧠 [Vision] rotation deadline reached after '
@@ -15680,6 +16236,10 @@ class DiscordBot:
                                    canon=None) -> str:
         """Read the captcha with NVIDIA NIM qwen when Gemini is quota-walled.
 
+        (Beats on entry — this runs exactly when every Gemini key is cooling,
+        i.e. the slowest moment a worker ever has. See _heartbeat.)
+
+
         • Degrades safely: with no NVIDIA_API_KEY this returns '' immediately, so
           behaviour is byte-for-byte today's.
         • BOUNDED, not per-tick: the gate's backoff loop calls _ai_vision_ocr (and
@@ -15700,6 +16260,7 @@ class DiscordBot:
           budget beats reading nothing and recording retry_later forever. The
           caller still applies the Wick length band to whatever we return.
         """
+        self._heartbeat()
         if not NVIDIA_API_KEY:
             return ''
         import hashlib
@@ -15807,6 +16368,94 @@ class DiscordBot:
                 }
                 return out;
             }''') or []
+        except Exception:
+            return []
+
+    async def _list_guild_channels_api(self, page: Page, gid: str) -> list:
+        """[{id, name}] for every TEXT channel this account can see in `gid`,
+        straight from Discord's own API.
+
+        The sidebar DOM is not a reliable census of a server's channels. It is
+        virtualised, categories collapse, and a channel below the fold simply
+        has no element to find — so _list_guild_channels can return a partial
+        list and never say so. GEODNET failed on exactly that shape: the bot
+        reported "16 channel(s) visible, checking ['👋｜welcome',
+        '🚫｜server-rules']" and never opened #✅|verify, which scores 0 on
+        _score_verify_channel — the best score there is. It did not lose the
+        ranking; it was never in the list to rank.
+
+        /guilds/{id}/channels returns what the ACCOUNT can see, so this widens
+        what we look at without ever inventing a channel we have no access to.
+        Types 0 (text), 5 (announcement) and 15 (forum) are the ones a gate is
+        ever posted in. Best-effort: any failure returns [] and the DOM list
+        stands on its own, exactly as before.
+        """
+        if not gid:
+            return []
+        try:
+            token = await self._extract_discord_token(page)
+        except Exception:
+            token = ''
+        if not token:
+            return []
+        try:
+            return await page.evaluate(r'''async ([gid, tok]) => {
+                try {
+                    const r = await fetch('/api/v9/guilds/' + gid + '/channels',
+                                          { headers: { authorization: tok },
+                                            credentials: 'include' });
+                    if (!r.ok) return [];
+                    const j = await r.json();
+                    if (!Array.isArray(j)) return [];
+                    return j
+                        .filter(c => c && [0, 5, 15].includes(c.type) && c.id)
+                        .map(c => ({ id: String(c.id), name: String(c.name || '') }));
+                } catch (e) { return []; }
+            }''', [gid, token]) or []
+        except Exception:
+            return []
+
+    async def _channels_mentioned_on_screen(self, page: Page, gid: str = '') -> list:
+        """[{id, name}] for every channel the MESSAGES on screen link to.
+
+        The deliberate complement of _list_guild_channels, which only reads the
+        left-hand sidebar (`r.left > 400` is its "not the channel list" test).
+        Both halves are needed, because the sidebar is not the whole truth:
+        Discord virtualises that list, so a channel below the fold has no <a>
+        in the DOM at all.
+
+        Measured on GEODNET: the welcome embed says, in as many words, "please
+        go to #✅|verify and react ✅ to verify yourself". #✅|verify scores 0 on
+        _score_verify_channel — the best score there is, which would have sent
+        the bot straight there — but the sidebar scan never returned it, so the
+        gate was not merely mis-ranked, it was never a candidate. The run then
+        spent its whole budget on #👋|welcome and #🚫|server-rules and reacted
+        to the WELCOME message instead, which verifies nothing.
+
+        A gate that tells you where to go is better evidence than any guess
+        made from channel names, and reading it costs no model call.
+        """
+        try:
+            return await page.evaluate(r'''(gid) => {
+                const out = [];
+                const seen = new Set();
+                for (const a of document.querySelectorAll('a[href*="/channels/"]')) {
+                    const m = (a.getAttribute('href') || '').match(/\/channels\/(\d+)\/(\d{5,})/);
+                    if (!m) continue;
+                    // Same guild only: an invite or cross-post link points somewhere
+                    // we have no business navigating to mid-verification.
+                    if (gid && m[1] !== gid) continue;
+                    const r = a.getBoundingClientRect();
+                    if (!(r.width && r.left > 400)) continue;   // message column only
+                    if (seen.has(m[2])) continue;
+                    seen.add(m[2]);
+                    let name = (a.textContent || '').trim().replace(/^#\s*/, '').trim();
+                    if (!name) name = (a.getAttribute('aria-label') || '').split(',')[0].trim();
+                    if (!name) continue;
+                    out.push({ id: m[2], name: name });
+                }
+                return out;
+            }''', gid or '') or []
         except Exception:
             return []
 
@@ -15967,6 +16616,28 @@ class DiscordBot:
                         return False, f'{kind} in link: "{m}"'
         return True, ''
 
+    # Discord's OWN pages that are not verification and must never be opened.
+    #
+    # discord.com is on the allowlist, and it has to be — invites, channel deep
+    # links and some bots' verify pages all live there. But the host is only
+    # half the question. Nearly every gate's rules post ends with
+    #
+    #   "Follow Discord's Terms of Service and Community Guidelines."
+    #
+    # and both of those are discord.com links, so the agent happily opened
+    # them: a navigation away from the gate, a page with nothing to click, and
+    # a round of the verification loop spent on it. The owner caught it doing
+    # exactly that and asked for it to stop.
+    #
+    # Matched on the PATH, first segment only, so a verify page that merely
+    # lives under a longer path is unaffected.
+    _DISCORD_NON_VERIFY_PATHS = (
+        'terms', 'guidelines', 'privacy', 'licenses', 'acknowledgements',
+        'company', 'careers', 'jobs', 'branding', 'press', 'blog', 'feedback',
+        'safety', 'moderation', 'nitro', 'download', 'developers', 'security',
+        'open-source', 'hypesquad', 'partners', 'streamermode', 'newsroom',
+    )
+
     def _link_allowed(self, href: str) -> bool:
         """True only for captcha/verification providers we are willing to navigate to."""
         h = (href or '').strip().lower()
@@ -15981,7 +16652,19 @@ class DiscordBot:
         # (as this first did) is a classic spoofing hole: hcaptcha.com.evil.test and
         # evil.test/hcaptcha.com both "contain" an allowed domain while belonging to the
         # attacker. Only the authority section decides where a request actually goes.
-        return any(host == d or host.endswith('.' + d) for d in self._VERIFY_LINK_ALLOW)
+        if not any(host == d or host.endswith('.' + d) for d in self._VERIFY_LINK_ALLOW):
+            return False
+        # Host passed. Now refuse Discord's own policy/marketing pages — see
+        # _DISCORD_NON_VERIFY_PATHS for why the host alone is not enough.
+        if host == 'discord.com' or host.endswith('.discord.com'):
+            try:
+                _path = h.split('/', 3)[3] if h.count('/') >= 3 else ''
+            except IndexError:
+                _path = ''
+            _first = _path.split('?')[0].split('#')[0].strip('/').split('/')[0]
+            if _first in self._DISCORD_NON_VERIFY_PATHS:
+                return False
+        return True
 
     async def _block_downloads(self, page: Page) -> None:
         """Refuse every download this context tries to start. A verification gate never
@@ -18280,7 +18963,16 @@ class DiscordBot:
                 # an arbitrary emoji, which is exactly what went wrong on
                 # XTrading: the gate asked for 🚀, the bot reacted 🚀 correctly,
                 # then this rule pressed "Click to react with frog".
-                _FURNITURE = ('click to react with', 'add reaction', 'forward',
+                # 'click to remove' is the TWIN of 'click to react with', and
+                # the more damaging one. Discord labels a reaction you have
+                # ALREADY added "Click to remove :name:", so pressing it
+                # un-reacts — undoing the exact thing the gate asked for.
+                # Measured on GEODNET: round 1 added ✅, round 2 matched this
+                # rule on "Click to remove white_check_mark" and took it off
+                # again, round 3 put it back, and the gate was then declared
+                # "not advancing". Eight runs ended that way.
+                _FURNITURE = ('click to react with', 'click to remove',
+                              'add reaction', 'forward',
                               'more', 'reply', 'edit', 'pin', 'copy text',
                               'mark unread', 'create thread')
                 for _want in _named:
@@ -18359,6 +19051,14 @@ class DiscordBot:
         #    there are few enough to be a gate", so a SINGLE survivor is unambiguous —
         #    Dyno's "click the OWL emoji to get verified" is exactly this shape. When there
         #    are a few, try to match the emoji the text actually names before asking anyone.
+        # NOTE: do NOT re-filter _react_items on `mine` here. It is already
+        # applied where the pools are built (see _fresh / _fresh_named above),
+        # and _click_reaction_fresh refuses to undo one of ours. Adding a
+        # second filter at this point measurably made things worse on GEODNET:
+        # instead of stopping once its own ✅ was on the message, the loop
+        # marched through ten DIFFERENT pills in the channel, rounds 1-10,
+        # spraying reactions across ten separate messages. One reaction on the
+        # right message is the goal; ten on the wrong ones is noise.
         if len(_react_items) == 1:
             return {'action': 'reaction', 'index': _react_items[0]['i'],
                     'reason': 'only reaction on a react-gate'}
@@ -18437,6 +19137,32 @@ class DiscordBot:
                 return {'action': 'link', 'index': l['i'],
                         'reason': 'known verification link (no model needed)'}
         return {'action': 'none', 'index': -1, 'reason': 'nothing verification-like'}
+
+    # A control whose whole job is to START verification is a ONE-SHOT: pressing
+    # it again never advances anything, it just posts another copy of the same
+    # challenge. That changes the screen text, which defeats the signature
+    # dedup, which licenses another press -- the loop that put three identical
+    # Captcha.bot prompts in Yoshi.exchange's #verify-here.
+    #
+    # THIS LIST EXISTS BECAUSE IT WAS WRITTEN TWICE AND THE COPIES DRIFTED.
+    # The press path tested for these words to pick a cap of 1; the exclusion
+    # set that tells the PICKER which controls are retired tested its own copy,
+    # which never got 'captcha' when the press path did. So "Enter Captcha" was
+    # retired at one press and then handed straight back by the picker, which
+    # retired it again, which handed it back -- five rounds in 132 ms on AXIUM
+    # (2026-12-03 03:46:54.292 to .424), burning the round budget before the
+    # captcha could be read. One list, one function, no drift.
+    _ONE_SHOT_LABELS = ('verify', 'verification', 'i am human', 'unlock',
+                        'get access', 'gain access', 'start', 'captcha')
+    _PRESS_CAP_ONE_SHOT = 1
+    _PRESS_CAP_DEFAULT = 3
+
+    @classmethod
+    def _press_cap(cls, label: str) -> int:
+        """How many times this control may be pressed in one channel."""
+        lab = (label or '').lower()
+        return (cls._PRESS_CAP_ONE_SHOT if any(w in lab for w in cls._ONE_SHOT_LABELS)
+                else cls._PRESS_CAP_DEFAULT)
 
     # Wick asks for a handful of characters. A read far outside this band is the model
     # having transcribed the instruction text or the decoys instead of the traced line.
@@ -19328,30 +20054,106 @@ class DiscordBot:
                     if (r.width >= 80 && r.height >= 40) return take(img, msg);
                 }
             }
+            // Strategy C: ANY plausible captcha image, Discord markup or not.
+            //
+            // A and B both require Discord's own containers — an embed, or a
+            // chat message. Neither exists on an EXTERNAL verification page,
+            // which is exactly where the Site-Agent runs, and a Discord modal
+            // can host the image outside the message list too. Measured live:
+            // AXIUM looped for minutes on "Wick captcha text found but image
+            // element not located" — it had decided to solve a captcha, then
+            // could not find the picture, so it typed nothing, cancelled, and
+            // pressed Enter Captcha again. Four rounds per pass, every pass.
+            //
+            // Gated three ways so it cannot grab an avatar or a banner: the
+            // page must TALK about a captcha, the image must be a wide strip
+            // (captchas are), and it must be big enough to read.
+            const pageTxt = (document.body.innerText || '').toLowerCase();
+            if (pageTxt.includes('captcha') || pageTxt.includes('are you human')
+                || pageTxt.includes('traced') || pageTxt.includes('verification')) {
+                let best = null, bestArea = 0;
+                for (const img of document.querySelectorAll('img')) {
+                    const r = img.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 30) continue;
+                    if (r.width > 900 || r.height > 500) continue;
+                    const ratio = r.width / Math.max(1, r.height);
+                    if (ratio < 1.2 || ratio > 12) continue;   // a wide strip
+                    const src = img.currentSrc || img.src || '';
+                    if (!src) continue;
+                    if (/avatar|icon|emoji|banner|logo/i.test(src)) continue;
+                    const area = r.width * r.height;
+                    if (area > bestArea) { best = img; bestArea = area; }
+                }
+                if (best) {
+                    // Hand back the nearest block of text as the instructions,
+                    // falling back to the page, so the model still gets told
+                    // what the puzzle wants.
+                    const host = best.closest('[class*="embed"], [role="dialog"], '
+                                            + 'form, section, article') || document.body;
+                    return take(best, host);
+                }
+            }
             return null;
         }''')
+        _viewport_fallback = False
         if not tagged:
-            logger.warning(f'🧠 [AI-Verify] {server_name}: Wick captcha text found but '
-                           f'image element not located')
-            return False
+            # NO <img> ANYWHERE — so read the SCREEN instead of giving up.
+            #
+            # Every strategy above hunts for an <img> element. A captcha drawn
+            # on a <canvas>, as a CSS background, or as inline SVG has no <img>
+            # to find, and the whole function used to return False here. The
+            # caller then re-pressed the gate button, the modal opened with
+            # nothing to type, it cancelled, and went round again — the loop
+            # the owner reported, measured at four passes a minute on AXIUM.
+            #
+            # The proof that giving up was wrong: on that very gate the vision
+            # agent, looking at a screenshot of the same page, reported "the
+            # captcha shows the numbers 8 and 0". The picture was right there;
+            # only the DOM query could not name it. So fall back to the same
+            # thing the vision agent sees — a viewport screenshot — and let the
+            # model read it. Costs one capture and works regardless of how the
+            # challenge is drawn.
+            try:
+                screenshot = await page.screenshot()
+            except Exception as e:
+                logger.warning(f'🧠 [AI-Verify] {server_name}: captcha text found, no '
+                               f'image element, and the screen could not be captured '
+                               f'either: {str(e)[:60]}')
+                return False
+            _page_text = ''
+            try:
+                _page_text = (await page.evaluate(
+                    '() => (document.body.innerText || "").slice(0, 700)') or '')
+            except Exception:
+                pass
+            tagged = {'src': '', 'nw': 0, 'nh': 0, 'instructions': _page_text}
+            _viewport_fallback = True
+            logger.info(f'🧠 [AI-Verify] {server_name}: no captcha <img> on the page — '
+                        f'reading the challenge off a screenshot of the screen instead')
 
         # 2. Get the picture. Prefer the ORIGINAL file over a screenshot: Discord scales
         #    the embed down to fit the message column, so the pixels on screen are a
         #    blurred copy of a sharper original — and blur is exactly what costs us
         #    characters. Screenshot only as a fallback.
-        screenshot = None
-        if tagged.get('src'):
-            screenshot = await self._fetch_image_bytes(page, tagged['src'])
-        _origin = 'original file'
-        if not screenshot:
-            _origin = 'element screenshot'
-            try:
-                screenshot = await page.locator(
-                    'img[data-captcha-img="1"]').first.screenshot(timeout=8000)
-            except Exception as e:
-                logger.warning(f'🧠 [AI-Verify] {server_name}: captcha capture failed: '
-                               f'{str(e)[:60]}')
-                return False
+        _origin = 'viewport screenshot'
+        if not _viewport_fallback:
+            # The normal path: an <img> was tagged above, so fetch its ORIGINAL
+            # file (sharper than the scaled copy on screen) or screenshot that
+            # one element. Skipped entirely when there is no element to address,
+            # in which case `screenshot` already holds the whole viewport.
+            screenshot = None
+            if tagged.get('src'):
+                screenshot = await self._fetch_image_bytes(page, tagged['src'])
+            _origin = 'original file'
+            if not screenshot:
+                _origin = 'element screenshot'
+                try:
+                    screenshot = await page.locator(
+                        'img[data-captcha-img="1"]').first.screenshot(timeout=8000)
+                except Exception as e:
+                    logger.warning(f'🧠 [AI-Verify] {server_name}: captcha capture failed: '
+                                   f'{str(e)[:60]}')
+                    return False
         _before = len(screenshot)
         screenshot = self._upscale_png(screenshot)
         logger.info(f'🧠 [AI-Verify] {server_name}: captcha image via {_origin} '
@@ -19451,7 +20253,9 @@ class DiscordBot:
                 if ('cdn.discordapp.com' in _u or 'media.discordapp.net' in _u
                         or 'cdn.discord.com' in _u):
                     await _t.close()
-            await page.bring_to_front()
+            # NO bring_to_front HERE — see _VERIFY_TAB_FRONT_NOTE. Closing the
+            # image tab is the job; deciding which tab the operator looks at is
+            # not, and doing it stole the front from the extension's join tab.
         except Exception:
             pass
 
@@ -19479,7 +20283,24 @@ class DiscordBot:
             const LABELS = ['answer', 'submit answer', 'enter answer',
                             'type answer', 'respond', 'solve', 'enter code',
                             'enter the code', 'type code', 'submit code',
-                            'verify code', 'input code'];
+                            'verify code', 'input code',
+                            // Pandez Guard Beta labels it "Enter Captcha";
+                            // Server Supervisor labels it "Next". Neither was
+                            // here, so after reading the image this function
+                            // could not find the button that opens the input,
+                            // gave up with "Answer button never appeared", and
+                            // the generic gate loop then pressed Enter Captcha
+                            // on its own — opening the modal with nobody left
+                            // to type into it. Cancel, press again, repeat:
+                            // measured at four rounds a pass on AXIUM.
+                            'enter captcha', 'open captcha', 'enter the captcha'];
+            // SECOND TIER. "Next" and "Continue" are too generic to sit in the
+            // list above — they appear on onboarding and rules screens that
+            // have nothing to do with a captcha — but they ARE the button on
+            // some gates. Only considered when no specific label is present,
+            // and only while a captcha image is actually on screen, which is
+            // the only state this function is ever called in.
+            const WEAK = ['next', 'continue'];
             // THE NEWEST ONE. Every failed attempt makes the bot post a FRESH
             // captcha message, each with its own Answer button, and this used
             // to return the FIRST match — the oldest message on screen. Its
@@ -19491,39 +20312,25 @@ class DiscordBot:
             // four identical captcha prompts stacking up in the channel.
             // Discord lays messages out oldest-first, so the newest Answer is
             // the LOWEST on the page.
-            const hits = [];
+            const hits = [], weakHits = [];
             for (const b of document.querySelectorAll('button, [role="button"]')) {
                 if (b.offsetParent === null) continue;
                 if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
                 const t = (b.textContent || '').trim().toLowerCase();
-                if (!LABELS.includes(t)) continue;
+                const strong = LABELS.includes(t);
+                if (!strong && !WEAK.includes(t)) continue;
                 const r = b.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0)
-                    hits.push({ x: r.left + r.width / 2, y: r.top + r.height / 2,
-                                top: r.top });
+                if (!(r.width > 0 && r.height > 0)) continue;
+                (strong ? hits : weakHits).push(
+                    { x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top });
             }
+            // A specific label always wins; "Next" is only used when there is
+            // no better candidate anywhere on screen.
+            if (!hits.length && weakHits.length) hits.push(...weakHits);
             if (!hits.length) return null;
             hits.sort((a, b) => b.top - a.top);          // lowest == newest
             return { x: hits[0].x, y: hits[0].y, count: hits.length };
         }'''
-        answer_btn = None
-        for _wait in range(24):          # 24 × 0.75s = 18s
-            try:
-                answer_btn = await page.evaluate(_ANSWER_JS)
-            except Exception:
-                answer_btn = None
-            if answer_btn:
-                break
-            await asyncio.sleep(0.75)
-        if not answer_btn:
-            logger.warning(f'🧠 [AI-Verify] {server_name}: Answer button never appeared '
-                           f'(waited 18s)')
-            return False
-        if (answer_btn.get('count') or 1) > 1:
-            logger.info(f'🧠 [AI-Verify] {server_name}: {answer_btn["count"]} captcha '
-                        f'prompts on screen — using the newest Answer button')
-        await _human_click_xy(page, answer_btn['x'], answer_btn['y'])
-        await asyncio.sleep(2)
 
         # 5. Type the answer into the modal the gate opens.
         #
@@ -19594,6 +20401,61 @@ class DiscordBot:
             best.n.setAttribute('data-bot-captcha-input', '1');
             return { ok: true, score: best.score, count: scored.length };
         }'''
+
+        # IS THE INPUT ALREADY OPEN? Then there is no button left to press.
+        #
+        # The gate round-loop presses buttons it finds named in the
+        # instructions, and "Enter Captcha" is one of them — so by the time
+        # this function runs, the modal it was about to open is very often
+        # ALREADY open and that button is gone from the page. Hunting for it
+        # then burns 18 seconds and returns False, the caller re-presses the
+        # gate button, and the modal reopens with nobody typing into it. That
+        # is exactly the loop the owner reported: box appears, stays empty,
+        # cancel, round again.
+        #
+        # Measured live on AXIUM: the captcha was read correctly ("s5z9vm")
+        # and then thrown away on "Answer button never appeared (waited 18s)".
+        _already_open = False
+        try:
+            _already_open = bool(await page.evaluate(_FIND_INPUT_JS))
+        except Exception:
+            _already_open = False
+
+        answer_btn = None
+        if _already_open:
+            logger.info(f'🧠 [AI-Verify] {server_name}: the captcha box is already '
+                        f'open — typing into it instead of looking for a button')
+        else:
+            for _wait in range(24):          # 24 × 0.75s = 18s
+                try:
+                    answer_btn = await page.evaluate(_ANSWER_JS)
+                except Exception:
+                    answer_btn = None
+                if answer_btn:
+                    break
+                # The modal can also open on its own while we wait (the gate
+                # loop may have clicked a beat earlier), so keep checking.
+                try:
+                    if await page.evaluate(_FIND_INPUT_JS):
+                        _already_open = True
+                        logger.info(f'🧠 [AI-Verify] {server_name}: the captcha box '
+                                    f'opened while waiting — typing into it')
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.75)
+        if not answer_btn and not _already_open:
+            logger.warning(f'🧠 [AI-Verify] {server_name}: Answer button never appeared '
+                           f'(waited 18s)')
+            return False
+        if answer_btn:
+            if (answer_btn.get('count') or 1) > 1:
+                logger.info(f'🧠 [AI-Verify] {server_name}: {answer_btn["count"]} captcha '
+                            f'prompts on screen — using the newest Answer button')
+            await _human_click_xy(page, answer_btn['x'], answer_btn['y'])
+            await asyncio.sleep(2)
+        # else: the box was already open (see above) — clicking anything now
+        # would only risk closing it or opening a second prompt.
         # WAIT LONGER, AND KNOCK TWICE. The modal is a Discord component
         # round-trip to the gate bot's own server, and Captcha.bot regularly
         # takes longer than 15s to answer. The old budget expired first and the
@@ -19843,6 +20705,16 @@ class DiscordBot:
     async def _ai_vision_json(self, image_bytes: bytes, instructions: str,
                                payload: str, schema: dict, timeout: float = 20) -> dict:
         """A vision call that comes back as JSON, racing free keys ahead of paid ones."""
+        # LIVENESS. Every model call is a place the worker can sit for a long
+        # time without changing phase — longer still when the key pool is
+        # cooling (observed: "10 keys: 0 live, 10 cooling (29s)" followed by an
+        # NVIDIA fallback). The tick that normally beats is blocked awaiting
+        # this, so without a beat here updated_at freezes and the panel says
+        # "NO ACTIVITY FOR 2M" next to a worker that is working hard. Beating
+        # here covers the vision agent, the gate decisions and the captcha
+        # path in one place; it is rate-limited to one small UPDATE per
+        # _HEARTBEAT_EVERY, so it costs nothing on a fast call.
+        self._heartbeat()
         try:
             from google.genai import types
         except Exception:
@@ -19986,6 +20858,160 @@ class DiscordBot:
         'logs in, downloads a file, or asks for a password — answer give_up instead.\n'
         '- index must be one of the indices listed. Explain briefly in `reason`.'
     )
+
+    # A gate that asks a QUESTION rather than a captcha. RenderBot's is the
+    # shape: "Question 1 — Do you understand that the official support email is
+    # support@renderfoundation.com?" with Yes/No, then a modal captioned "Type
+    # the support email" with a free-text box. The answer is never a puzzle —
+    # it is written in the channel, usually in the question itself — so this is
+    # a reading task, not a solving one.
+    _QUESTION_SCHEMA = {
+        'type': 'OBJECT',
+        'properties': {
+            'answer': {'type': 'STRING'},
+            'confident': {'type': 'BOOLEAN'},
+            'reason': {'type': 'STRING'},
+        },
+        'required': ['answer', 'confident'],
+    }
+
+    _QUESTION_INSTRUCTIONS = (
+        'This is a Discord server verification gate. A dialog is open asking '
+        'the user to TYPE an answer. The answer is almost always written '
+        'somewhere on the screen behind or inside the dialog — commonly in the '
+        'bot message that posed the question, or in the input placeholder.\n'
+        '\n'
+        'Read the dialog label and the surrounding messages, then return the '
+        'EXACT text that should be typed into the box.\n'
+        '\n'
+        'Rules:\n'
+        '- Return only the value itself. No quotes, no explanation, no prefix.\n'
+        '- If it asks for an email, return the full address exactly as shown.\n'
+        '- Copy capitalisation and punctuation exactly as it appears.\n'
+        '- Set confident=false if the answer is NOT visible on screen. Never '
+        'invent one: a wrong answer can fail the gate permanently.\n'
+        '- Never return a password, token, seed phrase or anything that looks '
+        'like a credential, whatever the dialog claims. Set confident=false '
+        'instead.'
+    )
+
+    async def _answer_gate_question(self, page: Page, server_name: str) -> bool:
+        """Answer a gate that asks a typed QUESTION rather than a captcha.
+
+        Separate from _solve_image_text_captcha because nothing here is a
+        puzzle: the gate states the answer and then asks you to repeat it, to
+        prove a human read the channel. There is no image to OCR, so that
+        function finds nothing and the dialog sits open and empty — the same
+        dead end the owner reported for captchas, in a different costume.
+
+        Returns True only when an answer was typed and submitted.
+        """
+        try:
+            _q = await page.evaluate(r'''() => {
+                const d = document.querySelector('[role="dialog"], [role="alertdialog"]');
+                if (!d) return null;
+                // A captcha dialog is somebody else's job — only take dialogs
+                // with no challenge image in or behind them.
+                for (const img of d.querySelectorAll('img')) {
+                    const r = img.getBoundingClientRect();
+                    if (r.width >= 80 && r.height >= 30) return null;
+                }
+                let box = null;
+                for (const i of d.querySelectorAll(
+                        'input:not([type="hidden"]):not([type="checkbox"])'
+                        + ':not([type="radio"]):not([type="button"])'
+                        + ':not([type="submit"]), textarea')) {
+                    const r = i.getBoundingClientRect();
+                    if (r.width >= 60 && r.height >= 10) { box = i; break; }
+                }
+                if (!box) return null;
+                if ((box.value || '').trim()) return null;   // already answered
+                box.setAttribute('data-gate-answer', '1');
+                return {
+                    label: (d.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+                    placeholder: (box.getAttribute('placeholder') || '').trim().slice(0, 200),
+                };
+            }''')
+        except Exception:
+            _q = None
+        if not _q:
+            return False
+
+        logger.info(f'❓ [AI-Verify] {server_name}: the gate is asking a question, not a '
+                    f'captcha — "{(_q.get("label") or "")[:70]}"')
+        try:
+            shot = await page.screenshot()
+        except Exception as e:
+            logger.warning(f'❓ [AI-Verify] {server_name}: could not capture the question: '
+                           f'{str(e)[:60]}')
+            return False
+
+        try:
+            decision = await self._ai_vision_json(
+                shot, self._QUESTION_INSTRUCTIONS,
+                json.dumps({'dialog': _q.get('label') or '',
+                            'placeholder': _q.get('placeholder') or '',
+                            'server': server_name}),
+                self._QUESTION_SCHEMA) or {}
+        except Exception as e:
+            logger.warning(f'❓ [AI-Verify] {server_name}: question read failed: '
+                           f'{str(e)[:70]}')
+            return False
+
+        answer = str(decision.get('answer') or '').strip()
+        if not decision.get('confident') or not answer or len(answer) > 200:
+            logger.info(f'❓ [AI-Verify] {server_name}: the answer is not on screen — '
+                        f'leaving it rather than guessing '
+                        f'({str(decision.get("reason") or "")[:60]})')
+            return False
+        # The prompt forbids credentials; enforce it here too rather than trust it.
+        if re.search(r'password|seed phrase|private key|recovery phrase|2fa|token',
+                     answer, re.I):
+            logger.warning(f'🚫 [Safety] {server_name}: the question wanted something '
+                           f'credential-shaped — refusing to type it')
+            return False
+
+        logger.info(f'❓ [AI-Verify] {server_name}: answering with "{answer[:60]}"')
+        try:
+            el = page.locator('[data-gate-answer="1"]').first
+            await el.click(timeout=5000)
+            for ch in answer[:200]:
+                await page.keyboard.type(ch, delay=random.randint(30, 90))
+            await asyncio.sleep(0.3)
+            if not await self._submit_open_dialog(page):
+                await page.keyboard.press('Enter')
+            await asyncio.sleep(2)
+        except Exception as e:
+            logger.warning(f'❓ [AI-Verify] {server_name}: typing the answer failed: '
+                           f'{str(e)[:70]}')
+            return False
+        logger.info(f'✅ [AI-Verify] {server_name}: question answered and submitted')
+        return True
+
+    async def _submit_open_dialog(self, page: Page) -> bool:
+        """Press the open dialog's own Submit/Confirm button, if it has one."""
+        try:
+            pt = await page.evaluate(r'''() => {
+                const d = document.querySelector('[role="dialog"], [role="alertdialog"]');
+                if (!d) return null;
+                for (const b of d.querySelectorAll('button, [role="button"]')) {
+                    const t = (b.textContent || '').trim().toLowerCase();
+                    if (!/^(submit|confirm|ok|send|continue|done|verify)$/.test(t)) continue;
+                    if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                    const r = b.getBoundingClientRect();
+                    if (r.width > 4 && r.height > 4)
+                        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+                }
+                return null;
+            }''')
+        except Exception:
+            pt = None
+        if not pt:
+            return False
+        try:
+            return await _human_click_xy(page, pt['x'], pt['y'])
+        except Exception:
+            return False
 
     _VISION_AGENT_SCHEMA = {
         'type': 'OBJECT',
@@ -20209,6 +21235,10 @@ class DiscordBot:
         history = []
         _bad_idx = 0
         for step in range(1, 9):
+            # Each step is a screenshot, a model decision and an action, and any
+            # of the three can take tens of seconds. Beat per step so a working
+            # agent never reads as a stalled worker.
+            self._heartbeat()
             if time.time() > deadline:
                 logger.info(f'👁️ [Vision-Agent] {server_name}: out of time')
                 return 'needs_manual'
@@ -20577,6 +21607,31 @@ class DiscordBot:
             # has an obvious gate like #✅-verify, walking three other channels to ask
             # "can we post?" is several seconds spent before even looking at the gate,
             # and the answer does not change what we do next anyway.
+            # The channel the server opens on is very often the welcome post
+            # itself, so fold in any gate it names BEFORE ranking — that is what
+            # lets the "clearly the gate" shortcut fire on a channel the sidebar
+            # never showed. before_count deliberately stays the SIDEBAR count: it
+            # is the baseline for "did a new stage appear?" later on.
+            try:
+                _known_ids = {c.get('id') for c in channels}
+                # Discord's own channel list first — the sidebar is virtualised
+                # and silently partial (see _list_guild_channels_api).
+                _api_ch = await self._list_guild_channels_api(page, _gid0)
+                for _ac in _api_ch:
+                    if _ac.get('id') and _ac['id'] not in _known_ids:
+                        _known_ids.add(_ac['id'])
+                        channels.append(_ac)
+                if _api_ch and len(channels) > before_count:
+                    logger.info(f'🧭 [AI-Verify] {server_name}: the sidebar showed '
+                                f'{before_count} channel(s), Discord lists '
+                                f'{len(_api_ch)} — using all of them')
+                for _mc in await self._channels_mentioned_on_screen(page, _gid0):
+                    if _mc.get('id') and _mc['id'] not in _known_ids:
+                        _known_ids.add(_mc['id'])
+                        channels.append(_mc)
+            except Exception:
+                pass
+
             ranked = await self._rank_verification_channels(channels, server_name)
             # NB: compare against None explicitly. `score or 99` reads 0 — the BEST
             # possible score, i.e. a channel literally called #verify — as falsy and
@@ -20629,6 +21684,38 @@ class DiscordBot:
                 nonlocal _cont_presses, _ever_acted
                 if _cont_presses >= _CONT_MAX:
                     return False
+                # NEVER PRESS "VERIFY" AT AN OPEN CAPTCHA BOX.
+                #
+                # When the round loop ran out of ideas it fell through to here,
+                # and here happily pressed Verify again — restarting the gate
+                # and throwing away the captcha prompt that was sitting on
+                # screen waiting for an answer. That is the second half of what
+                # the owner described: "you don't answer the captcha when you
+                # open it, instead you click verify again."
+                #
+                # If there is an answer box in front of us, the correct move is
+                # to answer it, so decline and let the captcha path run.
+                try:
+                    _box_open = await page.evaluate(r'''() => {
+                        const d = document.querySelector('[role="dialog"], [role="alertdialog"]');
+                        if (!d) return false;
+                        for (const i of d.querySelectorAll(
+                                'input:not([type="hidden"]):not([type="checkbox"])'
+                                + ':not([type="radio"]):not([type="button"])'
+                                + ':not([type="submit"]), textarea,'
+                                + ' [contenteditable="true"]')) {
+                            const r = i.getBoundingClientRect();
+                            if (r.width >= 40 && r.height >= 10) return true;
+                        }
+                        return false;
+                    }''')
+                except Exception:
+                    _box_open = False
+                if _box_open:
+                    logger.info(f'🧠 [AI-Verify] {server_name}: a captcha answer box is '
+                                f'open — not pressing a continuation button, that would '
+                                f'restart the gate and discard it')
+                    return False
                 try:
                     _c = await self._find_continuation_button(page)
                 except Exception:
@@ -20656,8 +21743,23 @@ class DiscordBot:
             # tell "a new stage appeared" from "we are looking at the one we
             # just finished".
             _worked_channel_names = set()
-            for ch in ranked[:3]:
+            # A WORK QUEUE, not a fixed slice. A gate that says "go to #verify"
+            # can only be obeyed if the channel it names can still be added
+            # after the scan has started — see _channels_mentioned_on_screen
+            # for why the sidebar alone misses it. Capped so a server that
+            # cross-links its channels cannot walk us around it forever.
+            _queue = list(ranked[:3])
+            _worked_ids = set()
+            _qi = 0
+            _QUEUE_MAX = 6
+            while _qi < len(_queue) and _qi < _QUEUE_MAX:
+                ch = _queue[_qi]
+                _qi += 1
+                if (ch.get('id') or '') in _worked_ids:
+                    continue
+                _worked_ids.add(ch.get('id') or '')
                 _worked_channel_names.add((ch.get("name") or ""))
+                self._heartbeat()
                 if time.time() > deadline:
                     logger.info(f'🧠 [AI-Verify] {server_name}: time budget spent')
                     return 'needs_manual'
@@ -20704,6 +21806,32 @@ class DiscordBot:
                         except Exception:
                             pass
                     await asyncio.sleep(0.4)
+                # FOLLOW THE INSTRUCTION THE GATE ACTUALLY GAVE.
+                # Now that the messages have painted, read which channels they
+                # point at. A message saying "go to #✅|verify and react ✅" is
+                # the server telling us exactly where its gate is, and it beats
+                # ranking channels by name — especially when the named channel
+                # never appeared in the sidebar scan at all, which is precisely
+                # how GEODNET was failed eight times in a row.
+                # Only an OBVIOUS gate (score <= 3) is followed, so a casual
+                # "see #announcements" cannot drag the scan off course.
+                try:
+                    for _mc in await self._channels_mentioned_on_screen(page, gid):
+                        _mid = _mc.get('id') or ''
+                        if not _mid or _mid in _worked_ids:
+                            continue
+                        if any((_q.get('id') or '') == _mid for _q in _queue):
+                            continue
+                        _ms = self._score_verify_channel(_mc.get('name') or '')
+                        if _ms is None or _ms > 3:
+                            continue
+                        logger.info(f'🧭 [AI-Verify] {server_name}: #{ch["name"]} points at '
+                                    f'#{_mc["name"]} — that is the gate this server names, '
+                                    f'going there next')
+                        _queue.insert(_qi, _mc)
+                except Exception:
+                    pass
+
                 if not (_scan.get('buttons') or _scan.get('links')
                         or _scan.get('reactions') or _scan.get('selects')):
                     # Print what the page DOES contain. Discord's markup is undocumented and
@@ -20761,6 +21889,9 @@ class DiscordBot:
                 # eight times is never right, so this bounds it even when the heuristic
                 # is wrong.
                 _label_presses = {}
+                # How many rounds in a row the picker handed back a control
+                # that is already retired. See the spin guard below.
+                _retired_spins = 0
                 # Instruction-named re-press allowance, (label, screen signature)
                 # → presses. A gate whose own text says "Click on `Continue`" may
                 # have that control pressed TWICE on one screen, because a
@@ -21039,15 +22170,30 @@ class DiscordBot:
                     # CHANGES the text (the bot replies), so without this the picker
                     # would hand back "Verify" on every round forever.
                     _capped = {k for k, n in _label_presses.items()
-                               if n >= (1 if any(w in k[1] for w in
-                                                 ('verify', 'verification', 'i am human',
-                                                  'unlock', 'get access', 'gain access',
-                                                  'start')) else 3)}
+                               if n >= self._press_cap(k[1])}
                     # A control whose instruction-named allowance for THIS screen is
                     # spent joins the hard-capped set, so rule 2a cannot pick it again.
                     _named_spent = {('button', lbl) for (lbl, sig), n
                                     in _named_presses.items()
                                     if sig == _sig and n >= _NAMED_MAX}
+                    # A QUESTION, NOT A CAPTCHA? Answer it before anything else.
+                    #
+                    # Some gates ask you to read the channel and type something
+                    # back — RenderBot's "Type the support email" being the
+                    # shape. There is no image, so the captcha path finds
+                    # nothing, and the picker only knows how to press controls,
+                    # so the dialog sat open and empty exactly the way a captcha
+                    # modal used to. _answer_gate_question declines unless the
+                    # answer is actually visible on screen, so a guess is never
+                    # typed into a gate that may only allow one.
+                    try:
+                        if await self._answer_gate_question(page, server_name):
+                            _ever_acted = True
+                            await asyncio.sleep(2)
+                            continue
+                    except Exception as _qe:
+                        logger.debug(f'gate question step raised: {str(_qe)[:70]}')
+
                     choice = await self._ai_pick_verification_action(
                         scan, server_name, exclude=_screen_used,
                         capped=_capped | _named_spent)
@@ -21102,11 +22248,13 @@ class DiscordBot:
                     # same challenge, which changes the screen text, which defeats the
                     # signature dedup, which licenses another press. That loop put three
                     # identical Captcha.bot prompts in Yoshi.exchange's #verify-here.
-                    _starts_verification = any(
-                        k in _label.lower()
-                        for k in ('verify', 'verification', 'i am human', 'unlock',
-                                  'get access', 'gain access', 'start'))
-                    _cap = 1 if _starts_verification else 3
+                    # A button that OPENS the captcha box is the same shape of
+                    # one-shot as Verify: each press just reopens the same modal.
+                    # Press it once; the solver then finds the box already open
+                    # and types into it, which is what the gate is waiting for.
+                    # See _press_cap -- it is also what builds `_capped` above,
+                    # so the picker and this check can no longer disagree.
+                    _cap = self._press_cap(_label)
                     if _label_presses.get(_lbl_key, 0) >= _cap:
                         # Do NOT leave the channel. Pressing Verify is what PRODUCES the
                         # next step — Captcha's reply carries the "Click here" link that
@@ -21118,11 +22266,28 @@ class DiscordBot:
                                     f'pressed {_cap}× — retiring it and reading what it '
                                     f'sent instead')
                         _label_presses[_lbl_key] = _cap + 1   # keep it excluded
+                        # SPIN GUARD. With _press_cap shared, the picker sees
+                        # this retirement on the very next round and chooses
+                        # something else. If some future rule ever hands the
+                        # same control back regardless, this stops it being a
+                        # free, instant loop that eats the round budget before
+                        # anything slow (a captcha read) gets a turn.
+                        _retired_spins += 1
+                        if _retired_spins >= 3:
+                            logger.info(
+                                f'🧠 [AI-Verify] {server_name}: the picker keeps '
+                                f'returning retired controls — stopping this round '
+                                f'loop instead of spinning')
+                            break
                         continue
                     _label_presses[_lbl_key] = _label_presses.get(_lbl_key, 0) + 1
                     if _named_hit:
                         _named_presses[_named_k] = _named_presses.get(_named_k, 0) + 1
                     _tried.add(_key)
+                    # Real progress — the spin guard counts CONSECUTIVE retired
+                    # picks, so a long multi-step gate that legitimately bumps
+                    # into a retired control now and then is not cut short.
+                    _retired_spins = 0
                     _screen_used.add((choice['action'], _label.lower().strip()[:40]))
 
                     logger.info(f'🧠 [AI-Verify] {server_name}: round {round_no} → '
@@ -22058,6 +23223,17 @@ class DiscordBot:
         self.config.browser_proxy_port = port
         self.db.set_account_endpoint(account.email, new_ep)
         self.db.incr_account(account.email, 'ip_switches')
+        # Re-publish to worker_status too, or the WORKERS card keeps showing the
+        # PRE-SWITCH exit IP. That row is written once, when a worker picks up an
+        # account (the only set_worker_status call), and under strategy 6 a worker
+        # stays on one account for the whole run — so there is no next pickup to
+        # correct it. The panel then contradicts itself: the Accounts table reads
+        # account_state and shows the new IP while this card shows the old one,
+        # and the IP pool reports the new endpoint free and the old one in use.
+        try:
+            self.db.set_worker_status(self.config.chrome_port, account.email, new_ep)
+        except Exception:
+            pass
         await asyncio.sleep(1)
         # PROOF the switch actually took effect: a fresh tab opens a NEW connection through the relay
         # (the repoint above force-closed the old tunnels), so this exit-IP check runs on the NEW
@@ -22192,6 +23368,17 @@ class DiscordBot:
         self.config.browser_proxy_port = port
         self.db.set_account_endpoint(account.email, new_ep)
         self.db.incr_account(account.email, 'ip_switches')
+        # Re-publish to worker_status too, or the WORKERS card keeps showing the
+        # PRE-SWITCH exit IP. That row is written once, when a worker picks up an
+        # account (the only set_worker_status call), and under strategy 6 a worker
+        # stays on one account for the whole run — so there is no next pickup to
+        # correct it. The panel then contradicts itself: the Accounts table reads
+        # account_state and shows the new IP while this card shows the old one,
+        # and the IP pool reports the new endpoint free and the old one in use.
+        try:
+            self.db.set_worker_status(self.config.chrome_port, account.email, new_ep)
+        except Exception:
+            pass
         return True
 
     async def _show_account_stats(self, page: Page, account: DiscordAccount, ok: bool = True):
@@ -22201,7 +23388,10 @@ class DiscordBot:
         try:
             st = self.db.get_account_state(account.email)
             counts = self.db.get_status_counts(account.email)
-            joined = self.db.get_joined_count(account.email)
+            # The REAL membership count, not the join log's sticky tally — this
+            # page is what declared "ENOUGH SERVERS REACHED - 102 / 100" for an
+            # account Discord put in 82. See get_effective_server_count.
+            joined = self.db.get_effective_server_count(account.email)
             _enough = self.db.get_config('enough_servers', ENOUGH_SERVERS)
             data = {
                 'email': account.email,
@@ -22318,7 +23508,8 @@ class DiscordBot:
         try:
             await sw.evaluate(
                 "(v) => chrome.storage.local.set({ _joinPaused: v })",
-                {'reason': reason, 'email': email, 'at': int(time.time() * 1000)})
+                {'reason': reason, 'email': email, 'by': 'bot',
+                 'at': int(time.time() * 1000)})
             return True
         except Exception as e:
             logger.debug(f'join pause write failed: {str(e)[:80]}')
@@ -22374,6 +23565,276 @@ class DiscordBot:
         except Exception:
             pass
         return out
+
+    async def _bomba_join_report(self, context, since_ms: int) -> dict:
+        """What the extension's join loop has done since `since_ms`.
+
+        WHY. Strategy 6 hands joining to the extension, and the bot's log went
+        silent about it entirely -- every line about joining came from the
+        bot's own (unused) joiner. So when the owner asked "is it joining? did
+        it reach the cap? did the handover run?" the answer was not in the log
+        at all; it had to be dug out of chrome.storage with a debugger.
+
+        Worse, the record itself had stopped. joinStateByUser was being flushed
+        from a setTimeout inside an MV3 service worker, which Chrome suspends
+        between the long CDP awaits a join is made of, so the batch was dropped
+        and nothing was written. Measured 2026-12-03: both profiles were
+        actively working through invites while their newest stored outcome was
+        47 hours old. The extension side is fixed (persistJoinStateDebounced
+        writes immediately now); this is the half that puts it in the log.
+
+        Returns {'joined': n, 'skipped': n, 'top': 'reason (n)'} for outcomes
+        stamped after `since_ms`, or {} when there is nothing to say.
+        """
+        sw = self._bomba_sw(context)
+        if not sw:
+            return {}
+        try:
+            rows = await sw.evaluate(
+                "(since) => chrome.storage.local.get(['joinStateByUser'])"
+                "  .then(s => {"
+                "    const by = (s && s.joinStateByUser) || {};"
+                "    const out = [];"
+                "    for (const per of Object.values(by))"
+                "      for (const v of Object.values(per || {}))"
+                "        if (v && (v.ts || 0) >= since)"
+                "          out.push({ state: v.state || '', reason: v.reason || '' });"
+                "    return out;"
+                "  })", int(since_ms))
+        except Exception as e:
+            logger.debug(f'join report read failed: {str(e)[:80]}')
+            return {}
+        if not rows:
+            return {}
+        joined = sum(1 for r in rows if (r.get('state') or '') == 'done')
+        skipped = sum(1 for r in rows if (r.get('state') or '') == 'skipped')
+        tally: dict = {}
+        for r in rows:
+            if (r.get('state') or '') != 'skipped':
+                continue
+            why = str(r.get('reason') or 'unknown')[:46]
+            tally[why] = tally.get(why, 0) + 1
+        top = ''
+        if tally:
+            _w, _n = max(tally.items(), key=lambda kv: kv[1])
+            top = f'{_w} ({_n})'
+        return {'joined': joined, 'skipped': skipped, 'top': top}
+
+    def _remember_server_cap(self, email: str) -> None:
+        """Record that Discord refused this account at its guild limit.
+
+        Durable because the fact is: an account at the cap is still at the cap
+        after a restart, and re-discovering that costs a real invite and puts
+        the refusal back on the owner's screen. Paired with
+        _forget_server_cap, which the 5-minute re-validation calls as soon as
+        the census shows the account back under the limit.
+        """
+        try:
+            # `time` is imported at module scope; datetime is not (it is pulled
+            # in locally where it is needed), and the value here only has to be
+            # readable, not parsed.
+            self.db.set_config(
+                f'server_cap:{email}',
+                time.strftime('%Y-%m-%d %H:%M:%S', time.localtime()))
+        except Exception as e:
+            logger.debug(f'could not record the server cap: {str(e)[:70]}')
+
+    def _forget_server_cap(self, email: str) -> None:
+        """Drop the durable cap note — the account can join again."""
+        try:
+            self.db.set_config(f'server_cap:{email}', '')
+        except Exception as e:
+            logger.debug(f'could not clear the server cap: {str(e)[:70]}')
+
+    def _start_interstitial_sweeper(self, context) -> None:
+        """Keep clearing Discord's one-time-login wall for the whole run.
+
+        WHY A BACKGROUND TASK AND NOT A STEP. The sweep was first called from
+        the strategy-6 keepalive, which is the right place for an account that
+        is joining — and useless for one that is not, because an account stuck
+        in the LOGIN or password-reset flow never reaches the keepalive. That
+        is exactly where it gets stuck, and the owner watched it happen:
+
+            port 9222  idx=5 discord.com/login/one-time?token=…  <== ACTIVE
+            port 9223  idx=5 www.gmx.com                         <== ACTIVE
+
+        — two workers parked on unanswered one-time-login pages (9222 had
+        accumulated two of them), while the two accounts that WERE joining sat
+        correctly on their first tab. It also explains "sometimes that first
+        tab does work but after a long time": the restore only began once login
+        finally finished.
+
+        So it runs on its own clock instead, from the moment the context exists
+        until the context closes — login, reset, handover and keepalive alike.
+        One URL string test per tab every few seconds; the DOM is only touched
+        on a tab actually sitting on that page.
+
+        Idempotent: a second call while one is already running is a no-op.
+        """
+        if getattr(context, '_interstitial_task', None) is not None:
+            return
+
+        async def _loop():
+            while True:
+                try:
+                    await asyncio.sleep(4)
+                    await self._clear_login_interstitials(context)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # A closed context ends the task; anything else is ignored
+                    # so a transient page error cannot kill the sweeper.
+                    try:
+                        if not context.pages:
+                            return
+                    except Exception:
+                        return
+
+        try:
+            task = asyncio.ensure_future(_loop())
+            context._interstitial_task = task
+            logger.info('🔓 [Login link] watching every tab for Discord\'s '
+                        '"Continue in Browser" wall')
+        except Exception as e:
+            logger.debug(f'interstitial sweeper not started: {str(e)[:70]}')
+
+    async def _clear_login_interstitials(self, context) -> int:
+        """Click through Discord's "Continue in Browser" wherever it appears.
+
+        A one-time login link lands on /login/one-time?token=… and Discord then
+        looks for the DESKTOP app: "We couldn't find the Discord app on your
+        device, but you can log in using the web version", with a single
+        Continue in Browser button. Until that is pressed, no session is
+        established — the page just sits there.
+
+        THIS IS A SWEEP, NOT A STEP, because the page is not always reached by
+        a path we are driving. It was first handled inside the password-reset
+        flow, and the owner immediately hit it again on a tab that flow never
+        touches: the link can be opened by the GMX branch, by the Bomba
+        handover's recovery, or in a tab Discord itself spawned. Anything that
+        can put that page on screen is covered by walking the context's tabs
+        once per keepalive tick.
+
+        Cheap: one URL string test per tab, and the DOM is only touched on a
+        tab actually sitting on that page. Returns how many were cleared.
+        """
+        cleared = 0
+        try:
+            pages = list(context.pages)
+        except Exception:
+            return 0
+        for p in pages:
+            try:
+                if p.is_closed():
+                    continue
+                _u = (p.url or '')
+                if 'discord.com' not in _u or '/login/one-time' not in _u:
+                    continue
+                # MATCHED AGAINST THE REAL MARKUP the owner captured:
+                #
+                #   <button data-mana-component="button" role="button"
+                #           class="button_F7qvhY … primary_F7qvhY …" type="button">
+                #     <div class="buttonChildrenWrapper_F7qvhY">
+                #       <div class="buttonChildren_F7qvhY">
+                #         <span …>Continue in Browser</span>
+                #
+                # The label is on a SPAN two levels down, so the text has to be
+                # read from the button's whole subtree (textContent does that)
+                # — and a selector that looked only at the span would click the
+                # span, not the control. Both routes are tried: the button
+                # whose subtree carries the label, and failing that the label
+                # itself walked up to its nearest button.
+                _hit = await p.evaluate(r"""() => {
+                    const want = /continue in browser|open in browser|use the web/i;
+                    const vis = (e) => {
+                        const r = e.getBoundingClientRect();
+                        return r.width >= 8 && r.height >= 8;
+                    };
+                    for (const b of document.querySelectorAll(
+                            'button, a, [role="button"], [data-mana-component="button"]')) {
+                        const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (!want.test(t) || !vis(b)) continue;
+                        b.click();
+                        return t.slice(0, 40);
+                    }
+                    // The label on its own, walked up to whatever is clickable.
+                    for (const el of document.querySelectorAll('span, div')) {
+                        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (!want.test(t) || t.length > 40) continue;
+                        const b = el.closest('button, a, [role="button"]');
+                        if (!b || !vis(b)) continue;
+                        b.click();
+                        return t.slice(0, 40);
+                    }
+                    return '';
+                }""")
+                if _hit:
+                    cleared += 1
+                    logger.info(f'🔓 [Login link] clicked "{_hit}" on Discord\'s '
+                                f'one-time-login page — finishing the sign-in')
+            except Exception:
+                continue
+        return cleared
+
+    async def _bomba_cap_pause(self, context, since_ms: int = 0) -> dict:
+        """The EXTENSION's own "Discord refused me, I am at the cap" report.
+
+        WHY THIS EXISTS. The bot's own detection (_at_server_cap) polls tab 1's
+        DOM every POLL_SEC = 8 seconds for Discord's refusal text. The extension
+        sees that same refusal the instant it happens, inside detectJoinError --
+        it opened the dialog, so it is reading the refusal as it arrives instead
+        of hoping the modal is still on screen eight seconds later. It then
+        writes a DURABLE _joinPaused record (background.js, the
+        'account at server cap' branch of handleJoinFailure).
+
+        Nothing on the bot side used to read that record. So the ONLY thing that
+        could start the Bomba handover was the 8-second DOM poll, and whenever
+        the poll missed the modal -- which is most of the time, because the
+        extension closes it and moves to the next invite -- the account just sat
+        there being refused over and over. That is precisely what the owner
+        reported: "even after u get this, u kept trying to join the servers
+        instead of doing what u should do by going to bomba". This closes that
+        gap: the extension reports, the bot acts.
+
+        WHOSE PAUSE IS IT? _joinPaused lives in chrome.storage.local, which is
+        per PROFILE -- i.e. per worker SLOT, not per account. A pause left behind
+        by whichever account used this slot before must never be read as a cap
+        on the account running now, or a healthy account would be logged out and
+        handed over. Two filters make that safe:
+
+          * `by: 'bot'` -- records the bot wrote itself (_bomba_join_pause) are
+            ignored, so a confirmation can never feed itself back in as fresh
+            evidence;
+          * `since_ms` -- the wall-clock moment this account's keepalive began.
+            The extension cannot stamp an email (it does not know one) but it
+            does stamp `at`, so anything older than the keepalive belongs to a
+            previous account and is ignored here. The entry-time
+            _bomba_join_resume is what clears those.
+
+        Returns the record when the extension is reporting a cap for THIS
+        account, {} otherwise. Never raises.
+        """
+        sw = self._bomba_sw(context)
+        if not sw:
+            return {}
+        try:
+            rec = await sw.evaluate(
+                "() => chrome.storage.local.get(['_joinPaused'])"
+                "  .then(s => (s && s._joinPaused) || null)")
+        except Exception as e:
+            logger.debug(f'cap-pause read failed: {str(e)[:80]}')
+            return {}
+        if not isinstance(rec, dict) or rec.get('by') == 'bot':
+            return {}
+        if 'cap' not in str(rec.get('reason') or '').lower():
+            return {}
+        try:
+            at = int(rec.get('at') or 0)
+        except Exception:
+            at = 0
+        if since_ms and at and at < since_ms:
+            return {}
+        return rec
 
     async def _dismiss_join_modal(self, page: Page) -> bool:
         """Close the refused "Join a Server" modal on the EXTENSION's tab.
@@ -22687,6 +24148,41 @@ class DiscordBot:
                         f'treating as needs_manual')
             result = 'needs_manual'
 
+        # GIVE UP ON A GATE THAT WILL NOT BUDGE.
+        #
+        # 'retry_later' has a defer budget; a gate that simply never completes
+        # had none. Its status ('gate_incomplete', 'verify_failed', …) stays
+        # retryable by design, so the sweep picked the same server again every
+        # cooldown, for ever. Measured: UXUY was swept 380 times in one day on
+        # one account — a server whose own rules post says verification happens
+        # in a channel this account cannot even see, so no number of retries
+        # was ever going to pass it.
+        #
+        # After GATE_ATTEMPT_MAX genuine attempts, settle it:
+        #   • can_post already true → 'joined'. The account HAS a voice here,
+        #     which is the only thing verifying was for, so call it done.
+        #   • otherwise → 'needs_manual', which is a settled status and takes
+        #     it out of the sweep while still reading honestly on the panel.
+        # Either way the 5-minute census keeps watching: if the server later
+        # grants access, can_post flips and the row speaks for itself.
+        if result not in ('verified', 'not_needed', 'scam'):
+            _att = defer_counts.get('att:' + name, 0) + 1
+            defer_counts['att:' + name] = _att
+            if _att >= GATE_ATTEMPT_MAX:
+                _can_post_now = False
+                try:
+                    _can_post_now = bool(self.db.get_census_can_post(account.email, gid))
+                except Exception:
+                    pass
+                result = 'not_needed' if _can_post_now else 'needs_manual'
+                logger.info(
+                    f'🚪 [Census sweep {slot + 1}] {name}: {_att} attempts and the gate '
+                    f'has not moved — '
+                    + (f'the account can already post here, so calling it done'
+                       if _can_post_now else
+                       f'marking it needs_manual so the sweep stops retrying it') +
+                    f' (the census still watches it for a change)')
+
         notifs_ok = False
         try:
             notifs_ok = await self._enable_all_notifications(verify_page, name)
@@ -22702,6 +24198,40 @@ class DiscordBot:
             now_status = str(self.db.get_server_status(account.email, name) or '')
         except Exception:
             now_status = ''
+        # Push the result straight into the census row so the panel moves NOW
+        # rather than at the next five-minute census. 'verified'/'not_needed'
+        # mean the account has a voice here, which is exactly what CAN POST
+        # reports; anything else leaves can_post alone for the census to settle.
+        try:
+            self.db.touch_account_guild(
+                account.email, gid, name,
+                join_status=now_status or None,
+                can_post=True if result in ('verified', 'not_needed') else None)
+        except Exception:
+            pass
+
+        # A QUOTA WALL IS NOT A FAILURE TO RETRY IN TWO MINUTES.
+        #
+        # The retry gap was shortened to 2 minutes because the owner rightly
+        # objected to being parked for 30. But when the attempt ended because
+        # every model key was refused on its DAILY quota, retrying in two
+        # minutes cannot possibly succeed — Google's daily limits do not reset
+        # until midnight Pacific — and each pointless retry spends the NVIDIA
+        # fallback budget, which is the only reader still working. Observed
+        # live: one server re-read off a screenshot three times in as many
+        # minutes, every one of them walled.
+        #
+        # So: a genuine failure keeps the owner's 2 minutes; a quota wall waits
+        # longer. Still far short of the old 30-minute blanket, and it applies
+        # only to the one case where speed buys nothing at all.
+        if now_status in CENSUS_QUOTA_BLOCKED_STATUSES:
+            cooldown[gid] = time.monotonic() + CENSUS_QUOTA_RETRY_SEC
+            logger.info(f'🧠 [Census sweep {slot + 1}] {name}: the model quota is '
+                        f'exhausted, not the gate — backing this server off for '
+                        f'{int(CENSUS_QUOTA_RETRY_SEC / 60)} min instead of '
+                        f'{int(CENSUS_RETRY_AFTER_SEC / 60)}, so the retry does not '
+                        f'burn the fallback reader for nothing')
+
         if now_status in CENSUS_SETTLED_STATUSES:
             pass            # keep the claim: it will be skipped by status anyway
         else:
@@ -22910,6 +24440,20 @@ class DiscordBot:
 
         self._record_verify_outcome(account, name, result, notifs_ok)
 
+        # Same live census update as the sweep path — see touch_account_guild.
+        # This is also the FIRST moment the bot knows about a guild the
+        # extension joined, so the row it creates here is what makes SERVERS
+        # and JOINED THIS RUN move within a tick instead of within five
+        # minutes.
+        try:
+            _st = str(self.db.get_server_status(account.email, name) or '')
+            self.db.touch_account_guild(
+                account.email, gid, name,
+                join_status=_st or None,
+                can_post=True if result in ('verified', 'not_needed') else None)
+        except Exception:
+            pass
+
         # ── Post-join bookkeeping the normal join loop does and strategy 6 was
         # skipping entirely. All of it is DOM/API only — no model calls.
 
@@ -22944,7 +24488,7 @@ class DiscordBot:
         # each run the finalisation.
         try:
             _enough = self.db.get_config('enough_servers', ENOUGH_SERVERS)
-            if (self.db.get_joined_count(account.email) >= _enough
+            if (self.db.get_effective_server_count(account.email) >= _enough
                     and getattr(self, '_finalized_for', None) != account.email):
                 self._finalized_for = account.email   # set BEFORE the await
                 logger.info(f'🏁 [Verify tab {slot + 1}] {account.email} reached '
@@ -22957,6 +24501,11 @@ class DiscordBot:
     # Discord's guild cap is ~100. An account below this is NOT at the cap, no
     # matter what text is on screen, so a false text match cannot destroy it.
     SERVER_CAP_NEAR = 95
+    # Discord's actual limit. SERVER_CAP_NEAR above is the "a refusal is
+    # believable at this count" threshold; this is the count at which no
+    # refusal is needed, because the account demonstrably cannot hold another
+    # guild. Reaching it is sufficient on its own to start the Bomba handover.
+    SERVER_CAP_HARD = 100
 
     # Handover retry budget. Attempt N waits _HANDOVER_BACKOFF[N] before N+1,
     # so a failing handover costs 3 attempts spread over ~80 minutes instead of
@@ -23185,7 +24734,7 @@ class DiscordBot:
         # SAME MOMENT. The count read above may have taken a round-trip to
         # Discord. Re-read the dialog now and require it to still be saying the
         # same thing, so the refusal we act on and the guild count we justify it
-        # with describe one moment and not two. mmurray was reported at the cap
+        # with describe one moment and not two. account-d was reported at the cap
         # on 98 guilds — plausible (Discord can refuse before an exact 100), but
         # only if the refusal really is current, which is what this checks.
         try:
@@ -23328,9 +24877,17 @@ class DiscordBot:
                 logger.debug(f'[Bomba] logout failed: {type(e).__name__}: {str(e)[:80]}')
 
         async def _open_inbox():
-            """Return a Page already sitting in this account's GMX inbox."""
+            """Return a Page already sitting in this account's GMX inbox.
+
+            Via self.gmx_handler, NOT self: _find_or_create_gmx_page is a method of
+            GMXHandler, and DiscordBot does not have one. The attribute lookup raised
+            AttributeError on every single call, which the except below swallowed into
+            'could not open the inbox … AttributeError' and a None — so the handover's
+            whole inbox branch ('gmx: open_inbox returned None — inbox not reached',
+            2026-12-03 05:10:17) had never once run. Every other GMX call on this class
+            already goes through self.gmx_handler."""
             try:
-                return await self._find_or_create_gmx_page(context, account)
+                return await self.gmx_handler._find_or_create_gmx_page(context, account)
             except Exception as e:
                 logger.warning(f'⚠️ [Bomba] could not open the inbox for {email}: '
                                f'{type(e).__name__}')
@@ -23466,7 +25023,13 @@ class DiscordBot:
                 + (f'next retry in {int(_next_ok[email] - time.monotonic())}s)'
                    if _left > 0 else 'no retries left this run)'))
 
-        for step in (result.get('steps') or [])[:12]:
+        # EVERY step, not the first 12. The handover's own account of itself is 12
+        # lines long before the recovery branch even starts, so [:12] cut the log off
+        # at exactly the point where a failure begins: the 2026-12-03 04:45 handover
+        # ended at 'pressed it (2/3)' and not one of the `wait: recovery dialog
+        # appeared` / `recover: …` lines that followed was ever written, which is why a
+        # recovery that had never once worked looked like a silent no-op.
+        for step in (result.get('steps') or []):
             logger.info(f'   [Bomba] {step}')
 
         self._activity('full', 'at Discord\'s server limit — finishing verifications')
@@ -23588,6 +25151,35 @@ class DiscordBot:
         # it is a paginated API walk. 0 forces one on the first pass.
         _last_census = 0.0
         CENSUS_EVERY = 300          # 5 minutes
+        # DISCARD ANYTHING THE PREVIOUS ACCOUNT LEFT IN THE QUEUE.
+        #
+        # _verifyQueue lives in chrome.storage.local, which is per PROFILE, and
+        # profiles are per worker SLOT, not per account — chrome_bot_profile_N
+        # is reused by whichever account the slot picks up next. The entries
+        # carry a guild_id and nothing else: no email. So a run stopped with
+        # entries still queued leaves them for the NEXT account, and the live
+        # census touch below would then write those guilds against the wrong
+        # email — phantom servers that inflate SERVERS and can push an account
+        # over the goal and retire it while it is nowhere near.
+        #
+        # Nothing the queue holds is lost by clearing it: every unverified
+        # guild the account is really in is already visible to the census
+        # sweep, which selects on can_post = 0.
+        try:
+            _sw0 = self._bomba_sw(page.context)
+            if _sw0:
+                _left = await _sw0.evaluate(
+                    "() => chrome.storage.local.get(['_verifyQueue'])"
+                    "  .then(s => (s._verifyQueue || []).length)"
+                    "  .then(n => chrome.storage.local.set({ _verifyQueue: [] })"
+                    "               .then(() => n))")
+                if _left:
+                    logger.info(f'🧹 [Strategy 6] cleared {_left} stale verify-queue '
+                                f'entry(ies) left on this profile by a previous run — '
+                                f'they carry no account, so they cannot be trusted '
+                                f'against {account.email}')
+        except Exception as _qe:
+            logger.debug(f'verify-queue clear skipped: {str(_qe)[:70]}')
         # Idle heartbeat. With nothing in the extension's queue the loop has
         # genuinely nothing to do, and the log goes silent for minutes at a
         # time — indistinguishable from a hang. Say so periodically instead.
@@ -23606,8 +25198,55 @@ class DiscordBot:
         # one-off.
         _cap_rechecked = 0.0
         CAP_RECHECK = 300.0         # re-validate a confirmed cap every 5 min
+        # The count-only cap check below. Cheap, but it opens a SQLite
+        # connection, and the keepalive ticks every 8 seconds.
+        _cap_counted = 0.0
+        CAP_COUNT_EVERY = 60.0
+        # Periodic "what has the extension been joining" line. Slow on purpose:
+        # it is a summary, not a trace, and the point is that the log can
+        # ANSWER the question rather than that it shouts about it.
+        _join_reported = time.monotonic()
+        _join_report_from = int(time.time() * 1000)
+        JOIN_REPORT_EVERY = 300.0
         _cap_modal_closed = False
         _join_resumed = False
+        # Wall clock (ms) when this account's keepalive began. _joinPaused is
+        # per PROFILE, not per account, so this is what tells a cap report the
+        # extension wrote for THIS account from one left behind by the account
+        # that used this slot before. See _bomba_cap_pause.
+        _ka_started_ms = int(time.time() * 1000)
+        # THE CAP MUST SURVIVE A RESTART.
+        #
+        # _cap_confirmed lives in this process. On a restart it comes back
+        # empty, so the first tick decided the account was NOT capped, lifted
+        # the extension's join pause, and let it spend an invite discovering
+        # the wall again -- one wasted join and one more "You must leave a
+        # server first to join." on screen per account per restart. Observed
+        # directly: 04:55 the cap was confirmed and joining paused; 05:00, two
+        # minutes after a restart, '▶️ [Join pause] cleared — ... is not at the
+        # cap'.
+        #
+        # The cap is a durable fact about the account, so it is stored like
+        # one. The CAP_RECHECK below still re-validates it against the census
+        # every 5 minutes and deletes the key the moment the account really is
+        # back under the limit, so this cannot wedge a healthy account.
+        try:
+            if self.db.get_config(f'server_cap:{account.email}', ''):
+                _seed = getattr(self, '_cap_confirmed', None)
+                if _seed is None:
+                    _seed = self._cap_confirmed = set()
+                if account.email not in _seed:
+                    _seed.add(account.email)
+                    logger.info(
+                        f'🧱 [Server cap] {account.email} was already confirmed at '
+                        f'Discord\'s limit before this restart — not re-testing it '
+                        f'with a real invite')
+        except Exception as _ce:
+            logger.debug(f'cap seed skipped: {str(_ce)[:70]}')
+        # Set when something proves the stored census is out of date -- today,
+        # a confirmed server cap. The census block below honours it and runs
+        # immediately instead of waiting out the rest of CENSUS_EVERY.
+        _force_census = False
 
         while True:
             try:
@@ -23617,6 +25256,41 @@ class DiscordBot:
                 # this the worker's updated_at goes stale and the desktop app
                 # cannot tell a working worker from a dead one.
                 self._heartbeat()
+
+                # PUT THE JOIN TAB BACK IN FRONT.
+                #
+                # Owner: "when the looking on first tab gets changed after a
+                # while to another tab or smth like that, it should be auto
+                # recovered to the first tab after a while so it keeps joining
+                # and doesnt stop" — and they are right that it is specifically
+                # the already-logged-in, already-joining case.
+                #
+                # `page` here IS tab 1, the tab the extension joins on. The
+                # extension selects it before each join, but anything in
+                # between can take the front: a verify tab, a captcha image, a
+                # panel tab, or the operator clicking around. A background tab
+                # gets deferred layout, so the join flow starts missing the +
+                # button and the invite dialog, and joining quietly stops.
+                #
+                # One restore per tick (POLL_SEC = 8). Skipped while this
+                # account is at the cap or joining is paused: there is nothing
+                # to join then, so stealing the front would only take the
+                # window away from whatever is actually working.
+                if (account.email not in (getattr(self, '_cap_confirmed', None) or set())
+                        and not page.is_closed()):
+                    try:
+                        await page.bring_to_front()
+                    except Exception:
+                        pass
+
+                # Discord's "Continue in Browser" wall, wherever it turned up.
+                # One URL test per tab; the DOM is only touched on a tab that
+                # is actually sitting on /login/one-time. See
+                # _clear_login_interstitials for why this is a sweep.
+                try:
+                    await self._clear_login_interstitials(context)
+                except Exception:
+                    pass
 
                 # Tab may have been closed by the extension / crash / navigation.
                 if page.is_closed():
@@ -23679,6 +25353,104 @@ class DiscordBot:
                     _capped = getattr(self, '_cap_confirmed', None)
                     if _capped is None:
                         _capped = self._cap_confirmed = set()
+
+                    if time.monotonic() - _join_reported > JOIN_REPORT_EVERY:
+                        _since_ms = _join_report_from
+                        _join_reported = time.monotonic()
+                        _join_report_from = int(time.time() * 1000)
+                        try:
+                            _jr = await self._bomba_join_report(context, _since_ms)
+                        except Exception:
+                            _jr = {}
+                        if _jr:
+                            logger.info(
+                                f'🔗 [Extension] {account.email}: '
+                                f'{_jr["joined"]} joined, {_jr["skipped"]} skipped in '
+                                f'the last {int(JOIN_REPORT_EVERY / 60)} min'
+                                + (f' — most common skip: {_jr["top"]}'
+                                   if _jr.get('top') else ''))
+                        elif account.email not in _capped:
+                            # Nothing at all. Either the queue is empty or the
+                            # join loop is wedged; both are worth seeing, and
+                            # neither used to appear anywhere.
+                            logger.info(
+                                f'🔗 [Extension] {account.email}: no join outcomes in '
+                                f'the last {int(JOIN_REPORT_EVERY / 60)} min')
+
+                    # THE EXTENSION'S OWN REPORT COMES FIRST -- it is the better
+                    # witness. It is the one that pasted the invite and read
+                    # Discord's refusal as it arrived; the DOM poll below only
+                    # sees the modal if it is still open on this tick, and it
+                    # usually is not. See _bomba_cap_pause for why this cannot
+                    # fire on a pause belonging to a previous account.
+                    if account.email not in _capped:
+                        try:
+                            _ext_cap = await self._bomba_cap_pause(
+                                context, _ka_started_ms)
+                        except Exception:
+                            _ext_cap = {}
+                        if _ext_cap:
+                            _capped.add(account.email)
+                            self._remember_server_cap(account.email)
+                            # Start the recheck clock here so the first
+                            # re-validation is CAP_RECHECK away -- by then the
+                            # forced census has landed and the count it reads is
+                            # real, not the stale one that justified this cap.
+                            _cap_rechecked = time.monotonic()
+                            _cap_modal_closed = False
+                            _force_census = True
+                            logger.warning(
+                                f'🧱 [Server cap] {account.email}: the extension '
+                                f'was refused by Discord -- '
+                                f'"{str(_ext_cap.get("reason") or "")[:60]}". Joining '
+                                f'is already paused; handing the account over to the '
+                                f'Bomba panel and re-counting its servers.')
+
+                    # AND THE COUNT ALONE, WITHOUT WAITING TO BE REFUSED.
+                    #
+                    # Everything above waits for Discord to say no. That is one
+                    # signal too few. The owner put it plainly: "when we get
+                    # that max reached servers u should go to bombanything.com
+                    # and add the accounts" -- reaching the limit is the event,
+                    # not being told about it.
+                    #
+                    # It also closes a real hole. A refusal only happens if
+                    # something tries to join; an account that is full and
+                    # happens to have nothing queued never produces one, so it
+                    # would sit there un-handed-over indefinitely. At
+                    # SERVER_CAP_HARD guilds the conclusion needs no refusal:
+                    # there is no room, so joining is over for this account.
+                    #
+                    # Read at most once a minute -- get_account_guild_stats
+                    # opens its own SQLite connection, and the keepalive ticks
+                    # every 8 seconds. The census that feeds it is kept fresh by
+                    # the force-refresh above, so this is not reading a number
+                    # from five minutes ago.
+                    if (account.email not in _capped
+                            and time.monotonic() - _cap_counted > CAP_COUNT_EVERY):
+                        _cap_counted = time.monotonic()
+                        try:
+                            _gc_now = int((self.db.get_account_guild_stats(account.email)
+                                           or {}).get('total_servers') or 0)
+                        except Exception:
+                            _gc_now = 0
+                        if _gc_now >= self.SERVER_CAP_HARD:
+                            _capped.add(account.email)
+                            self._remember_server_cap(account.email)
+                            _cap_rechecked = time.monotonic()
+                            _cap_modal_closed = False
+                            logger.warning(
+                                f'🧱 [Server cap] {account.email}: {_gc_now} guilds — '
+                                f'that is Discord\'s limit, so there is no room for '
+                                f'another one. Not waiting to be refused: pausing '
+                                f'joining and handing the account to the Bomba panel.')
+                            if await self._bomba_join_pause(
+                                    context, 'at Discord server cap', account.email):
+                                logger.info(
+                                    f'⏸️ [Join pause] {account.email}: the extension '
+                                    f'will not start another join; the verify tabs '
+                                    f'take over')
+
                     if account.email in _capped:
                         # STILL capped? The flag is sticky because an account at
                         # 99 guilds does not fall below the cap by itself — but
@@ -23693,8 +25465,32 @@ class DiscordBot:
                                            or {}).get('total_servers') or 0)
                             except Exception:
                                 _gc = 0
+                            # A LOW COUNT IS NOT PROOF THE CAP IS GONE.
+                            # The census is a snapshot taken up to CENSUS_EVERY
+                            # ago and it is the number the panel shows -- which
+                            # is why the owner saw "95 servers" on an account
+                            # Discord had already refused at 100. Lifting the
+                            # cap on that number would un-pause joining into a
+                            # wall. So believe it only when the extension is NOT
+                            # currently being refused; otherwise keep the cap and
+                            # re-count.
+                            _ext_still = {}
                             if _gc and _gc < self.SERVER_CAP_NEAR:
+                                try:
+                                    _ext_still = await self._bomba_cap_pause(
+                                        context, _ka_started_ms)
+                                except Exception:
+                                    _ext_still = {}
+                            if _ext_still:
+                                logger.info(
+                                    f'🧱 [Server cap] {account.email}: the census '
+                                    f'says {_gc} guilds, but Discord is still refusing '
+                                    f'the extension — keeping the cap and re-counting '
+                                    f'rather than trusting the lower number')
+                                _force_census = True
+                            elif _gc and _gc < self.SERVER_CAP_NEAR:
                                 _capped.discard(account.email)
+                                self._forget_server_cap(account.email)
                                 _cap_modal_closed = False   # a future cap gets its own
                                 logger.info(
                                     f'🧱 [Server cap] {account.email}: down to {_gc} '
@@ -23707,6 +25503,9 @@ class DiscordBot:
                             await self._handover_at_server_cap(context, account)
                     elif await self._at_server_cap(page, account.email):
                         _capped.add(account.email)
+                        self._remember_server_cap(account.email)
+                        _cap_rechecked = time.monotonic()
+                        _force_census = True
                         # STOP JOINING. Every join from here is refused, so the
                         # extension grinding on (captcha solves and all) is pure
                         # waste — and it is what left the "Join a Server" modal
@@ -23801,13 +25600,45 @@ class DiscordBot:
                     # census await, slot 0 cannot be mid-verification while it
                     # runs. Sequential-on-slot-0 is strictly cheaper and just as
                     # safe.
-                    if time.time() - _last_census > CENSUS_EVERY:
-                        _last_census = time.time()
+                    if _force_census or time.time() - _last_census > CENSUS_EVERY:
+                        # FORCED, NOT JUST SCHEDULED.
+                        #
+                        # Hitting Discord's cap proves the stored count is
+                        # wrong: Discord refuses at 100 guilds, so an account it
+                        # just refused holds 100 -- whatever the last sweep
+                        # recorded. Waiting out the rest of the five-minute
+                        # interval is what left "95 servers" on the panel for an
+                        # account that was already full, and what fed the stale
+                        # number to the cap re-validation above. Clear the flag
+                        # first: the failure path below already arranges a
+                        # prompt retry, and a census that keeps failing must not
+                        # turn into a hot loop against Discord.
+                        _force_census = False
+                        # STAMP ON SUCCESS, NOT ON ATTEMPT.
+                        #
+                        # This used to set _last_census before the await. The
+                        # census returns {} without raising when the token
+                        # cannot be read or the fetch fails — so a silent
+                        # failure had already consumed the entire interval and
+                        # the next attempt was five minutes away. Several in a
+                        # row and every census-backed number on the panel is
+                        # stale for an unbounded multiple of the interval,
+                        # which is not what "every 5 minutes" promises.
+                        _census_ok_now = False
                         try:
                             _cp = await _ensure_verify_tab(0)
-                            await self._census_account_guilds(_cp, account)
+                            _census_ok_now = bool(
+                                await self._census_account_guilds(_cp, account))
                         except Exception as e:
                             logger.debug(f'census skipped: {str(e)[:80]}')
+                        if _census_ok_now:
+                            _last_census = time.time()
+                        else:
+                            # Retry sooner than a full interval, but NOT on the
+                            # next 8-second tick: a census that cannot run must
+                            # not turn into a hot loop against Discord.
+                            _last_census = (time.time() - CENSUS_EVERY
+                                            + CENSUS_RETRY_GAP_SEC)
 
                     # ── Parallel verify: one task per verify slot ────────────
                     # Each task takes ONE guild, from one of TWO work sources,
@@ -23867,11 +25698,69 @@ class DiscordBot:
                     # Lower verify_tabs, or supply a paid key, if the log fills
                     # with 429s — the work still completes, just slower.
                     try:
-                        _pending = [e for e in (await self._bomba_queue_read(context))
-                                    if str(e.get('guild_id') or '').strip()
-                                    not in handled_gids]
+                        _queue_now = await self._bomba_queue_read(context)
                     except Exception:
-                        _pending = []
+                        _queue_now = []
+
+                    # THE EXTENSION'S JOINS, LIVE. This queue is the bot's first
+                    # and only notice that the extension has joined something —
+                    # the census would not see it for up to five minutes, which
+                    # is why SERVERS and JOINED THIS RUN sat still while joining
+                    # was plainly happening.
+                    #
+                    # Deliberately BEFORE the handled_gids filter below. Taking
+                    # it from the filtered list meant a guild already claimed
+                    # for verification was dropped before it was ever recorded,
+                    # so it stayed invisible until the next census. Measured
+                    # live: of the twelve most recent joins on one worker, six
+                    # had no census row at all, every one of them minutes old.
+                    # Every guild the extension reports gets a row; what the
+                    # verify slots then do with it is a separate question.
+                    #
+                    # Written ONCE per guild, not once per tick: _seen_live is
+                    # an in-memory set, so a queue sitting at 15 entries for
+                    # several minutes costs 15 single-row upserts in total, not
+                    # 15 every eight seconds. The set is bounded by the guild
+                    # cap (~100/account) so it cannot grow without limit.
+                    try:
+                        _seen_live = getattr(self, '_live_guild_rows', None)
+                        if not isinstance(_seen_live, dict):
+                            _seen_live = self._live_guild_rows = {}
+                        _now_live = time.time()
+                        # TIME-BOUNDED, not once-ever. A plain "seen" set meant a
+                        # guild was recorded once and never again — and this is
+                        # the bomba-REJOIN extension, whose entire job is
+                        # re-joining servers the account was kicked from. Kick,
+                        # census deletes the row, extension re-joins: with a
+                        # permanent set that re-join was never written, so the
+                        # server stayed invisible AND the sweep could not verify
+                        # it (no row to select). Re-touching on a 2-minute floor
+                        # keeps writes to at most one per guild per two minutes
+                        # while letting a genuine re-join land.
+                        for _e in _queue_now:
+                            _eg = str(_e.get('guild_id') or '').strip()
+                            if not _eg:
+                                continue
+                            _k = (account.email, _eg)
+                            if _now_live - _seen_live.get(_k, 0.0) < 120.0:
+                                continue
+                            _seen_live[_k] = _now_live
+                            self.db.touch_account_guild(
+                                account.email, _eg,
+                                str(_e.get('guild_name') or '').strip())
+                        # Keep the ledger from growing across a long multi-account
+                        # run: anything untouched for 10 minutes cannot suppress
+                        # anything useful.
+                        if len(_seen_live) > 1000:
+                            for _k2 in [k for k, t in _seen_live.items()
+                                        if _now_live - t > 600.0]:
+                                _seen_live.pop(_k2, None)
+                    except Exception:
+                        pass
+
+                    _pending = [e for e in _queue_now
+                                if str(e.get('guild_id') or '').strip()
+                                not in handled_gids]
 
                     # Is the census half allowed to run this tick? Pacing only:
                     # one census batch per CENSUS_SWEEP_PACE_SEC. The queue
@@ -24133,10 +26022,27 @@ class DiscordBot:
         # Already reached the 100-server goal on a prior run → don't re-join; just show the stats page.
         try:
             _enough = self.db.get_config('enough_servers', ENOUGH_SERVERS)
-            if self.db.is_account_done(account.email) or self.db.get_joined_count(account.email) >= _enough:
-                logger.info(f'🏁 {account.email} already reached the {_enough}-server goal — showing stats, skipping joins.')
+            _eff = self.db.get_effective_server_count(account.email)
+            if _eff >= _enough:
+                logger.info(f'🏁 {account.email} already reached the {_enough}-server goal '
+                            f'({_eff} servers) — showing stats, skipping joins.')
                 await self._finalize_account(page, account)
                 return
+            if self.db.is_account_done(account.email):
+                # RETIRED ON A NUMBER THAT WAS NEVER TRUE, or true once and no
+                # longer. The old goal check counted the join log's sticky
+                # is_member flag, which never falls — so accounts were retired
+                # at "104 joined" while Discord had them in 67, and kicks after
+                # a genuine 100 were invisible too. Either way the account is
+                # below the goal NOW, so put it back to work instead of
+                # showing it a stats page for a goal it has not got.
+                logger.info(f'↩️ {account.email} was marked done but is in {_eff} server(s), '
+                            f'short of {_enough} — un-retiring it and carrying on joining')
+                try:
+                    self.db.mark_account_done(account.email, False)
+                except Exception:
+                    pass
+                account.done_enough = False
         except Exception:
             pass
 
@@ -24878,7 +26784,7 @@ class DiscordBot:
                         logger.warning(f'⚠️ Join-progress recording failed for {server.name}: {str(_rpe)[:80]}')
                     consecutive_unable = 0  # a real join broke any rate-limit streak
                     # 100 joined servers = ENOUGH → stop this account, show its stats, keep the window.
-                    _jc = self.db.get_joined_count(account.email)
+                    _jc = self.db.get_effective_server_count(account.email)
                     _enough = self.db.get_config('enough_servers', ENOUGH_SERVERS)
                     if _jc >= _enough:
                         logger.info(f'🏁 {account.email} reached {_jc} joined servers (≥{_enough}) — ENOUGH. Finalizing + showing stats.')
@@ -26810,11 +28716,7 @@ class DiscordBot:
             if closed:
                 logger.info(f'🧹 [AI-Verify] {server_name}: closed {closed} leftover '
                             f'verification tab(s) — back on Discord')
-            # Make sure Discord is the tab in front again.
-            try:
-                await page.bring_to_front()
-            except Exception:
-                pass
+            # NO bring_to_front HERE EITHER — see _VERIFY_TAB_FRONT_NOTE.
         except Exception:
             pass
         return closed
@@ -27073,18 +28975,53 @@ class DiscordBot:
 
         '' means "could not tell", never "nobody". Callers must treat it as
         unverified rather than as a match.
+
+        IT MUST SEND THE TOKEN. This used to fetch /api/v9/users/@me with no
+        Authorization header, relying on cookies — and Discord's user API does
+        not authenticate that way. The request came back 401 EVERY time, so
+        this returned '' EVERY time, so "could not tell" was not an edge case:
+        it was the only answer this function ever gave. Both callers treat ''
+        as "unverified, carry on", which meant the identity check that exists
+        precisely to stop a worker running the wrong account had never once
+        actually run.
+
+        What that cost, measured on 2026-12-03 04:10 with three workers: the
+        shared queue handed account-b the profile still signed in as account-a,
+        the resume path saw a live session, asked whose it was, got '', and
+        accepted it. The next census wrote account-a's 96 guilds (77 postable, 19
+        read-only) into account-b's rows and account-b's 91 into account-a's.
+        Two accounts' censuses swapped, silently.
+
+        _census_account_guilds already knew the right shape — it extracts the
+        token and sends `authorization` — so this does the same.
         """
         try:
             if page.is_closed():
                 return ''
-            return await page.evaluate(r'''async () => {
-                try {
-                    const r = await fetch('/api/v9/users/@me');
-                    if (!r.ok) return '';
-                    const j = await r.json();
-                    return (j && j.email) ? j.email : '';
-                } catch (e) { return ''; }
-            }''') or ''
+        except Exception:
+            return ''
+        try:
+            tok = await self._extract_discord_token(page)
+        except Exception:
+            tok = ''
+        try:
+            return await page.evaluate(r'''async (tok) => {
+                const tries = [];
+                if (tok) tries.push({ authorization: tok });
+                // Cookie-only as a LAST resort rather than the only attempt:
+                // harmless if Discord ever accepts it, useless otherwise.
+                tries.push(undefined);
+                for (const headers of tries) {
+                    try {
+                        const r = await fetch('/api/v9/users/@me',
+                                              headers ? { headers } : undefined);
+                        if (!r.ok) continue;
+                        const j = await r.json();
+                        if (j && j.email) return j.email;
+                    } catch (e) { /* next */ }
+                }
+                return '';
+            }''', tok) or ''
         except Exception:
             return ''
 
@@ -27146,16 +29083,29 @@ class DiscordBot:
                 # The "Verification Required" wall renders at /channels/@me with the app
                 # chrome behind it — _app_shell_ready already refuses that, but a token
                 # for a DIFFERENT account would also look "live", so confirm identity.
-                who = await page.evaluate(r'''async () => {
-                    try {
-                        const r = await fetch('/api/v9/users/@me');
-                        if (!r.ok) return '';
-                        const j = await r.json();
-                        return (j && j.email) ? j.email : '';
-                    } catch (e) { return ''; }
-                }''')
+                #
+                # ONE IMPLEMENTATION. This used to carry its own copy of the
+                # /users/@me fetch, with the same missing Authorization header
+                # as _logged_in_email — so it too answered '' every time and
+                # the `if who and ...` guard below never fired. Call the shared
+                # one, which now sends the token.
+                who = await self._logged_in_email(page)
                 if who and who.lower() != (account.email or '').lower():
                     logger.info(f'♻️ Session on screen belongs to {who} — not reusing it')
+                    return False
+                if not who:
+                    # FAIL CLOSED, AND IT IS CHEAP TO DO SO HERE.
+                    #
+                    # Unverifiable is not the same as verified. Reusing a
+                    # profile whose owner we cannot name is exactly how
+                    # account-b ended up working as account-a. Refusing costs
+                    # almost nothing at this point: the caller falls through to
+                    # step 2, which INJECTS THIS ACCOUNT'S OWN saved token —
+                    # no captcha, no email round-trip, and correct by
+                    # construction. A full login only happens if that fails too.
+                    logger.info('♻️ [Resume] the profile has a live session but Discord '
+                                'would not say whose — not reusing it; the saved token '
+                                f'for {account.email} is used instead')
                     return False
                 return True
             except Exception:
@@ -27379,6 +29329,16 @@ class DiscordBot:
             # Log proxy IP for sticky session debugging
             await self._check_proxy_ip(page)
 
+            # The one-time-login wall can appear at ANY point from here on —
+            # this login, the password reset that may follow, the Bomba
+            # handover's recovery. Start the watcher before any of them rather
+            # than waiting for the keepalive, which a stuck account never
+            # reaches. See _start_interstitial_sweeper.
+            try:
+                self._start_interstitial_sweeper(page.context)
+            except Exception:
+                pass
+
             # Wait for login form / authorize-ip / account chooser / channels — FAST poll
             # (0.5s) with AUTO-RECOVERY when the "Choose an account / Please log in again"
             # screen blocks the email form.
@@ -27424,13 +29384,29 @@ class DiscordBot:
                     if not who:
                         # /api/v9/users/@me did not answer (offline, rate limited,
                         # a wall). Unverifiable identity is not the same as a
-                        # confirmed match, so say so rather than implying it was
-                        # checked and passed.
-                        logger.info('✅ Already logged in (identity not confirmable '
-                                    f'right now) — URL: {current_url[:60]}')
-                    else:
-                        logger.info(f'✅ Already logged in as {who} — URL: '
-                                    f'{current_url[:60]}')
+                        # confirmed match — and the whole reason this check
+                        # exists is that the profile on screen is very often the
+                        # PREVIOUS account's. Accepting it used to be survivable
+                        # only because it was believed to be rare; it was not
+                        # rare, it was universal (the probe sent no token and so
+                        # always answered ''), and it swapped two accounts'
+                        # censuses on 2026-12-03.
+                        #
+                        # So treat "cannot tell" as "not mine" and log in
+                        # properly. The cost is one login; the cost of being
+                        # wrong is joining and verifying as another account and
+                        # crediting the results to this one.
+                        logger.warning(
+                            f'🔀 A live session is on screen but Discord would not say '
+                            f'whose, and this worker is running {account.email} — '
+                            f'signing out and logging in properly rather than assuming '
+                            f'it is the right one')
+                        if await self._clear_discord_session(page):
+                            continue          # back to waiting for the login form
+                        logger.error('❌ Could not clear the unidentified session')
+                        return 'failed'
+                    logger.info(f'✅ Already logged in as {who} — URL: '
+                                f'{current_url[:60]}')
                     await self._save_login_token(page, account)
                     return 'already_logged_in'
 
@@ -27663,6 +29639,34 @@ class DiscordBot:
                     if 'please reset your password to log in' in ptl or '/reset' in purl:
                         logger.error(f'❌ Discord requires password reset for {account.email}')
                         return 'password_reset_required'
+                    # A PLAIN WRONG PASSWORD IS A DIFFERENT THING, AND IT WAS
+                    # NOT BEING TOLD APART FROM A FAILED LOGIN.
+                    #
+                    # "Login or password is invalid." means the credentials are
+                    # stale, not that the account is flagged. Discord sends NO
+                    # email for it, so the reset branch below -- which goes
+                    # straight to the inbox because a flagged account has
+                    # already been mailed -- finds nothing and the login just
+                    # retries the same dead password until the attempts run
+                    # out. The owner watched that happen on a login form with
+                    # the error under BOTH fields.
+                    #
+                    # It is a live case, not a theoretical one: the Bomba panel
+                    # ROTATES the Discord password when it registers an account
+                    # (see the discord_password the handover hands back), so
+                    # every account that has been through a handover has a
+                    # stored password Discord no longer accepts.
+                    #
+                    # Reported separately so the caller can click "Forgot your
+                    # password?" first and actually cause an email to exist.
+                    if any(k in ptl for k in (
+                            'login or password is invalid',
+                            'invalid email or password',
+                            'password you entered is incorrect')):
+                        logger.warning(
+                            f'🔑 Discord rejected the stored password for '
+                            f'{account.email} ("login or password is invalid")')
+                        return 'bad_credentials'
                 except Exception:
                     pass
                 await asyncio.sleep(0.4)
@@ -28461,8 +30465,35 @@ class DiscordBot:
                 await discord_page.close()
                 return False
 
-            elif login_result == 'password_reset_required':
+            elif login_result in ('password_reset_required', 'bad_credentials'):
                 logger.info(f'🔑 Password reset required for {account.email}, starting reset flow...')
+                # WHICH OF THE TWO DECIDES WHETHER AN EMAIL EXISTS YET.
+                #
+                # 'password_reset_required' = Discord already flagged the
+                # account and auto-sent the mail; asking for another one only
+                # pops a fresh captcha and makes the real mail look stale
+                # (that is what the comment below is about).
+                #
+                # 'bad_credentials' = nothing has been sent. The reset link has
+                # to be REQUESTED, and _trigger_password_reset_email is the
+                # function that does it -- written for exactly this and, until
+                # now, called from nowhere at all. trigger_time is stamped
+                # before the click so the inbox step rejects any older Discord
+                # mail and waits for the one we just caused.
+                _reset_trigger = 0
+                if login_result == 'bad_credentials':
+                    _reset_trigger = time.time()
+                    if not await self._trigger_password_reset_email(discord_page, account):
+                        logger.error(
+                            f'❌ {account.email}: could not request a password reset — '
+                            f'"Forgot your password?" was not reachable on this page')
+                        try:
+                            await discord_page.close()
+                        except Exception:
+                            pass
+                        return False
+                    logger.info(f'📧 {account.email}: reset requested — reading the inbox '
+                                f'for the link Discord has just sent')
                 # DON'T click "Forgot your password?" first. "Please reset your password to log in"
                 # means Discord already flagged the account and AUTO-SENT the "Account Disabled /
                 # suspicious activity" email — which CARRIES the Reset Password button. For a disabled
@@ -28471,7 +30502,8 @@ class DiscordBot:
                 # stamps a fresh trigger_time that makes the existing email look "stale" in GMX.
                 # Go STRAIGHT to GMX and use the newest existing reset/disabled email
                 # (trigger_time=0 → accept the LATEST Discord message regardless of age).
-                new_password = await self.gmx_handler.handle_password_reset(context, account, trigger_time=0)
+                new_password = await self.gmx_handler.handle_password_reset(
+                    context, account, trigger_time=_reset_trigger)
                 if new_password:
                     # Discord's reset page signs the account IN as soon as the new password
                     # is accepted — the reset flow logs "Logged into Discord:
@@ -28700,20 +30732,90 @@ class DiscordBot:
             attempt += 1
             logger.info(f'🔄 Attempt {attempt}/{max_attempts} for {account.email}')
 
+            # If this worker's Chrome is gone there is nothing left to retry ON:
+            # every remaining attempt fails instantly with "Target page, context
+            # or browser has been closed". Say that once, plainly, instead of
+            # three identical errors that look like the ACCOUNT failed.
+            # The probe page is KEPT — closing the last page is what kills a
+            # persistent context in the first place.
+            if not context.pages:
+                try:
+                    await context.new_page()
+                except Exception:
+                    logger.error(f'🧯 {account.email}: this worker\'s Chrome is no longer '
+                                 f'running — ending the account here instead of retrying '
+                                 f'into a closed browser (progress saved)')
+                    return
+
             # WATCHDOG: never let one account hang a worker forever (e.g. a stuck captcha
             # modal that won't solve). Cap the attempt; on timeout, auto-recover (close
             # stray tabs) and move on — DB-saved join progress resumes on the next attempt.
+            # A STALL detector, not a stopwatch.
+            #
+            # This was `asyncio.wait_for(..., timeout=2400)` — a flat 40-minute
+            # ceiling per attempt. _process_account_login runs the keepalive
+            # loop, which is MEANT to keep going until the account reaches its
+            # server goal, so on a healthy run it does not return inside 40
+            # minutes. Every run therefore died at the 40-minute mark no matter
+            # how well it was going. Observed live: both workers killed at
+            # 22:25 mid-census holding 70 and 43 servers, nowhere near the cap,
+            # and the whole run exited seconds later. That is what "running for
+            # hours and still 2 joins" actually was — it only ever ran for 40
+            # minutes at a time.
+            #
+            # Cancel only when the worker has stopped REPORTING anything, so an
+            # account that is still joining and verifying runs as long as it
+            # needs to (the owner's standing ask: don't stop before the cap).
+            _task = asyncio.ensure_future(
+                self._process_account_login(context, account))
+            self._last_heartbeat = time.monotonic()
+            _stalled = False
             try:
-                _ok = await asyncio.wait_for(
-                    self._process_account_login(context, account),
-                    timeout=2400  # 40 min hard ceiling per attempt (login is ~minutes; rest is joining)
-                )
-            except asyncio.TimeoutError:
-                logger.error(f'⏱️ {account.email}: attempt {attempt} hit the 40-min watchdog — recovering & moving on (progress saved)...')
+                while True:
+                    _done, _ = await asyncio.wait({_task}, timeout=30)
+                    if _done:
+                        break
+                    _idle = time.monotonic() - getattr(self, '_last_heartbeat', 0.0)
+                    if _idle >= ACCOUNT_STALL_SEC:
+                        _stalled = True
+                        _task.cancel()
+                        try:
+                            await _task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        break
+            except asyncio.CancelledError:
+                # The worker itself is being shut down — don't leave the
+                # account task orphaned behind us.
+                _task.cancel()
+                raise
+
+            if _stalled:
+                logger.error(f'⏱️ {account.email}: attempt {attempt} reported nothing for '
+                             f'{int(ACCOUNT_STALL_SEC / 60)} min — recovering & moving on '
+                             f'(progress saved)...')
                 _ok = False
-                # Recovery: close stray Discord/captcha tabs so the next attempt starts clean
+                # Recovery: close stray Discord/captcha tabs so the next attempt
+                # starts clean — but open a keeper tab FIRST.
+                #
+                # This is a PERSISTENT context, so closing its last page shuts
+                # Chrome down, and that is exactly what used to happen: the
+                # recovery closed every discord.com tab, Chrome exited, and
+                # attempts 2 and 3 then failed instantly with
+                # "BrowserContext.new_page: Target page, context or browser has
+                # been closed" — burning the account's entire retry budget in
+                # twelve seconds and ending the run. about:blank is ignored by
+                # the extension's tab query, so the keeper cannot be mistaken
+                # for a join tab.
+                _keeper = None
+                try:
+                    _keeper = await context.new_page()
+                except Exception:
+                    _keeper = None
                 try:
                     for _p in list(context.pages):
+                        if _keeper is not None and _p is _keeper:
+                            continue
                         try:
                             _u = (_p.url or '')
                             if 'discord.com' in _u or 'hcaptcha' in _u:
@@ -28722,6 +30824,11 @@ class DiscordBot:
                             pass
                 except Exception:
                     pass
+            else:
+                # Re-raises whatever _process_account_login raised, at the same
+                # place the old await did, so IPFlaggedError and friends still
+                # reach their handlers below unchanged.
+                _ok = _task.result()
 
             if _ok:
                 logger.info(f'✅ Account {account.email} processed successfully')
@@ -29449,6 +31556,18 @@ async def run_multi_worker(ips: list, strategy: int, num_workers: int = None) ->
                       'detail': f'timed out after {_BOMBA_AUDIT_TIMEOUT_SEC:.0f}s'}
         except Exception as _ae:
             _audit = {'ok': False, 'present': [], 'detail': type(_ae).__name__}
+        # Log what the audit actually DID, not just the headline. "0 present, 4 absent
+        # (of 4)" is indistinguishable from a check that is silently broken, and for a
+        # whole night that is all bot.log held: nothing said WHICH addresses were
+        # checked, nor what each one resolved to, so a correct-but-surprising verdict
+        # could not be told apart from a false one without a live browser. The steps
+        # carry one line per email plus the login / intro / fleet-modal outcomes.
+        # INFO when nothing came back present — that is the surprising case, the one
+        # someone opens the log for — and DEBUG when the audit did find accounts.
+        _asteps = _audit.get('steps') or []
+        _alog = logger.debug if (_audit.get('present') or []) else logger.info
+        for _astep in _asteps:
+            _alog(f'   [Bomba audit] {_astep}')
         if not _audit.get('ok'):
             logger.warning('⚠️ [Bomba audit] could not be completed '
                            f'({_audit.get("detail", "unknown")}) — continuing the run '
@@ -29560,6 +31679,22 @@ async def run_multi_worker(ips: list, strategy: int, num_workers: int = None) ->
     # dynamically now, so there's no fixed per-worker list to print).
     print('\n' + '=' * 70)
     print(f'  Workers: {num_workers}   IPs: {ip_count}   Accounts: {len(all_accounts)} (shared queue)')
+    # ALSO TO THE LOG, NOT ONLY THE CONSOLE.
+    #
+    # Started from the desktop app the bot's stdout goes to a pipe nobody reads,
+    # so this banner — the one line that says how many workers were actually
+    # started — existed only where it could not be seen. The owner asked "why
+    # did I choose 4 workers and only 2 are working", and answering it meant
+    # reconstructing the count from '[Worker 3/4]' prefixes further down. Put
+    # the number itself in bot.log, with what was asked for beside it, so the
+    # question is answerable directly. (The clamp below logs separately when it
+    # is the thing that reduced the count; this fires either way.)
+    logger.info(
+        f'🧵 Run starting with {num_workers} worker(s)'
+        + (f' (settings asked for {_asked_workers})' if _asked_workers != num_workers
+           else '')
+        + f' · {len(all_accounts)} enabled account(s) in the shared queue · '
+        + f'{ip_count} IP(s)')
     print('=' * 70)
     for i in range(num_workers):
         profile = 'chrome_bot_profile' if i == 0 else f'chrome_bot_profile_{i}'

@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -304,17 +305,83 @@ _ZERO_JOIN_COUNTS = {'joined': 0, 'applied': 0, 'refused': 0, 'other': 0,
                      'recorded': 0, 'in_servers': 0}
 
 
-def _join_counts_by_email() -> dict:
-    """email -> bucketed server_joins counts, in one GROUP BY instead of one query per
-    account. Same bucket definitions as main.py's get_status_counts, plus `other`,
-    `recorded` (every outcome row = every server actually attempted) and `in_servers`."""
+def _run_started_utc() -> Optional[str]:
+    """When the CURRENT run started, as a 'YYYY-MM-DD HH:MM:SS' UTC string.
+
+    None when no run is going, which callers read as "no run to scope to".
+    bot_control.started_at is an ISO-8601 UTC timestamp; server_joins.joined_at
+    is written by SQLite's datetime('now'), which is also UTC, so the two are
+    directly comparable once the ISO 'T' and offset are trimmed.
+    """
+    try:
+        ctl = _db.get_control() or {}
+        if not ctl.get('running'):
+            return None
+        raw = str(ctl.get('started_at') or '').strip()
+        if not raw:
+            return None
+        return raw.replace('T', ' ')[:19]
+    except Exception:
+        return None
+
+
+def _new_guilds_by_email(since: str) -> dict:
+    """email -> how many servers the account ENTERED since `since` (UTC string).
+
+    This, not the server_joins bucket, is what "joined this run" means under
+    strategy 6. The bot does not do the joining there — the bomba-rejoin
+    extension does — so server_joins only ever gets a row when the BOT itself
+    touches a server, and even then a post-join step overwrites the 'joined'
+    status with its own outcome (see _IN_SERVER_STATUSES). The card therefore
+    sat at 0 while the account was visibly gaining servers.
+
+    account_guilds.first_seen is written when the census meets a guild for the
+    first time, and the census reads Discord's own /users/@me/guilds. So it
+    counts every join regardless of who performed it — bot, extension, or the
+    owner by hand — and it moves in step with the SERVERS tile beside it, which
+    is exactly the consistency that was missing.
+    """
     out = {}
     try:
         conn = _connect()
         try:
             rows = conn.execute(
-                'SELECT email, status, COUNT(*) FROM server_joins GROUP BY email, status'
-            ).fetchall()
+                'SELECT email, COUNT(*) FROM account_guilds '
+                'WHERE first_seen IS NOT NULL AND first_seen >= ? '
+                'GROUP BY email', (since,)).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        rows = []
+    for email, n in rows:
+        if email:
+            out[email] = int(n or 0)
+    return out
+
+
+def _join_counts_by_email(since: Optional[str] = None) -> dict:
+    """email -> bucketed server_joins counts, in one GROUP BY instead of one query per
+    account. Same bucket definitions as main.py's get_status_counts, plus `other`,
+    `recorded` (every outcome row = every server actually attempted) and `in_servers`.
+
+    `since` (a UTC 'YYYY-MM-DD HH:MM:SS' string) restricts the count to rows
+    touched at or after that instant — which is what makes the run_* buckets
+    actually about this run. Without it these are ALL-TIME totals, and the
+    worker card was labelling them "joined this run": it read "40 JOINED THIS
+    RUN" on a run that was minutes old and had joined one server.
+    """
+    out = {}
+    try:
+        conn = _connect()
+        try:
+            if since:
+                rows = conn.execute(
+                    'SELECT email, status, COUNT(*) FROM server_joins '
+                    'WHERE joined_at >= ? GROUP BY email, status', (since,)).fetchall()
+            else:
+                rows = conn.execute(
+                    'SELECT email, status, COUNT(*) FROM server_joins '
+                    'GROUP BY email, status').fetchall()
         finally:
             conn.close()
     except Exception:
@@ -386,10 +453,19 @@ def _account_snapshot() -> dict:
     except Exception:
         flags = {}
     worker_rows = _live_worker_rows()
+    _since = _run_started_utc()
     return {
         'states': _account_states(),
         'joins': _join_counts_by_email(),
+        # Genuinely scoped to the current run. Falls back to the all-time map
+        # when nothing is running, so the card shows the last known figures
+        # rather than blanking out between runs.
+        'run_joins': _join_counts_by_email(_since) if _since else None,
+        # Servers ENTERED this run, from the census — the only source that sees
+        # the extension's joins. See _new_guilds_by_email.
+        'run_new_guilds': _new_guilds_by_email(_since) if _since else None,
         'census': _census_counts_by_email(),
+        'capped': _capped_emails(),
         'reasons': _flag_reasons(),
         'flags': flags,
         'worker_rows': worker_rows,
@@ -408,9 +484,13 @@ def _account_view(row: dict, running_emails: Optional[dict] = None,
     """
     email = row['email']
     if snap is None:
+        _s = _run_started_utc()
         snap = {'states': {email: _db.get_account_state(email)},
                 'joins': _join_counts_by_email(),
+                'run_joins': _join_counts_by_email(_s) if _s else None,
+                'run_new_guilds': _new_guilds_by_email(_s) if _s else None,
                 'census': _census_counts_by_email(),
+                'capped': _capped_emails(),
                 'reasons': _flag_reasons(),
                 'flags': (_db.get_account_flags() or {}),
                 'workers': running_emails if running_emails is not None else _worker_status_by_email(),
@@ -419,6 +499,17 @@ def _account_view(row: dict, running_emails: Optional[dict] = None,
     state = snap['states'].get(email) or {'current_endpoint': None, 'attempts': 0,
                                           'ip_switches': 0, 'done': False}
     counts = snap['joins'].get(email) or dict(_ZERO_JOIN_COUNTS)
+    # The run_* block below reports THIS RUN. When a run is going, read it from
+    # the run-scoped map; otherwise fall back to the all-time counts (same
+    # numbers as before, and the card is not showing a live run anyway).
+    _run_map = snap.get('run_joins')
+    run_counts = (_run_map.get(email) or dict(_ZERO_JOIN_COUNTS)) if _run_map is not None else counts
+    # "Joined this run" comes from the census when a run is going, because the
+    # extension does the joining and never writes server_joins. Falls back to
+    # the bot's own bucket when there is no run to scope to.
+    _new_map = snap.get('run_new_guilds')
+    run_joined = (int(_new_map.get(email) or 0)
+                  if _new_map is not None else run_counts['joined'])
     census = snap['census'].get(email) or dict(_ZERO_CENSUS)
     done = bool(state.get('done'))
     worker = workers.get(email)
@@ -489,20 +580,24 @@ def _account_view(row: dict, running_emails: Optional[dict] = None,
         'owned': census['owned'],
         'total_reach': census['total_reach'],
         'census_at': census['last_census'],             # None when never censused
-        'run_joined': counts['joined'],
-        'run_refused': counts['refused'],
-        'run_applied': counts['applied'],
-        'run_other': counts['other'],
-        'run_recorded': counts['recorded'],
-        'run_in_servers': counts['in_servers'],
+        # Discord refused this account at its guild cap and it has been handed
+        # to the Bomba panel. Reported next to SERVERS because the count on its
+        # own is a snapshot and can lag the refusal -- see _capped_emails.
+        'at_server_cap': _at_cap(email, census, snap),
+        'run_joined': run_joined,
+        'run_refused': run_counts['refused'],
+        'run_applied': run_counts['applied'],
+        'run_other': run_counts['other'],
+        'run_recorded': run_counts['recorded'],
+        'run_in_servers': run_counts['in_servers'],
         'run_attempts': state.get('attempts', 0),
         'run_ip_switches': state.get('ip_switches', 0),
     })
     view['run'] = {
         'scope': 'run',
-        'joined': counts['joined'], 'refused': counts['refused'],
-        'applied': counts['applied'], 'other': counts['other'],
-        'recorded': counts['recorded'], 'in_servers': counts['in_servers'],
+        'joined': run_joined, 'refused': run_counts['refused'],
+        'applied': run_counts['applied'], 'other': run_counts['other'],
+        'recorded': run_counts['recorded'], 'in_servers': run_counts['in_servers'],
         'attempts': state.get('attempts', 0),
         'ip_switches': state.get('ip_switches', 0),
     }
@@ -573,6 +668,21 @@ def _totals(per_account: list) -> dict:
     t['idle'] = sum(1 for a in per_account if a.get('status') == 'idle')
     t['deferred'] = sum(1 for a in per_account if a.get('status') == 'deferred')
     t['errored'] = sum(1 for a in per_account if a.get('status') in ('error', 'disabled'))
+    # How many accounts a run could actually WORK with right now. Not the same
+    # as `active` (which counts accounts already running) and not the same as
+    # `accounts_total` (which counts rows in accounts.json, enabled or not).
+    #
+    # This is what the Start button gates on. Pressing Start with nothing
+    # enabled used to launch a run that opened browsers, found no account to
+    # dispatch, and exited — looking exactly like a crash. The same count backs
+    # the server-side refusal in start_bot, so the button and the API cannot
+    # disagree about whether a run is possible.
+    t['runnable'] = sum(
+        1 for a in per_account
+        if a.get('enabled')
+        and not a.get('done')
+        and not a.get('deferred')
+        and a.get('status') != 'disabled')
     return t
 
 
@@ -730,6 +840,12 @@ async def reset_account(email: str) -> None:
         conn.execute('DELETE FROM account_state WHERE email = ?', (email,))
         conn.execute('DELETE FROM server_joins WHERE email = ?', (email,))
         conn.execute('DELETE FROM flagged_accounts WHERE email = ?', (email,))
+        # The guild census too, now that the ENOUGH_SERVERS goal is judged on
+        # it rather than on server_joins. Without this, Reset cleared
+        # account_state.done and the very next goal check read the untouched
+        # census, saw the account already at the target, and marked it done
+        # again — making Reset a no-op for the one thing it is pressed for.
+        conn.execute('DELETE FROM account_guilds WHERE email = ?', (email,))
         conn.commit()
     finally:
         conn.close()
@@ -1667,6 +1783,8 @@ async def get_status() -> dict:
         'accounts_total': totals['accounts_total'],
         'accounts_active': totals['active'],
         'accounts_done': totals['done'],
+        # Accounts a run could dispatch right now — what Start gates on.
+        'accounts_runnable': totals['runnable'],
         'total_joined': totals['joined'],
         'ips_total': len(ips),
         'ips_in_use': len({ep for ep in in_use if ep in ips}),
@@ -1809,6 +1927,26 @@ async def start_bot(num_workers: Optional[int] = None, strategy: Optional[int] =
                     'strategy': cfg.get('captcha_strategy') or strategy,
                     'use_proxies': not use_own_ip}
 
+        # NOTHING TO RUN? Then do not start.
+        #
+        # A run with no enabled account opens its browsers, finds no account to
+        # dispatch, and exits seconds later — which on the dashboard is
+        # indistinguishable from a crash. Refusing here is both clearer and
+        # cheaper, and it means the Start button and the API agree: the button
+        # gates on `accounts_runnable`, which is this same count.
+        #
+        # Checked AFTER the already-running branch above, so this can never
+        # interfere with a run that is already going.
+        try:
+            _, _totals_now, _ = await _fleet()
+            _runnable = int(_totals_now.get('runnable') or 0)
+        except Exception:
+            _runnable = 1          # unreadable roster: fail OPEN, never wedge Start
+        if _runnable <= 0:
+            raise ApiError(409, 'No account is enabled, so there is nothing for a '
+                                'run to do. Enable at least one account on the '
+                                'Accounts screen first.')
+
         _db.set_config('num_workers', workers)
         _db.set_config('captcha_strategy', strategy)
         # Frozen, main.py is not a file on disk — it exists only as a module inside
@@ -1901,9 +2039,42 @@ _NEEDS_VERIFICATION_SQL = (
     # no gate at all, so it is read-only for this account rather than pending.
     # The three below are the opposite — a gate exists and has not been passed,
     # which is exactly what "needs verification" should surface.
-    "(join_status IN ('gate_pending','needs_manual','verify_failed',"
-    "'verify_unreachable','gate_incomplete','verify_quota_blocked','') "
-    "OR join_status IS NULL)")
+    #
+    # NOT can_post is part of the DEFINITION, not an optimisation. Without it
+    # this counted every server whose join_status was NULL or '' — including
+    # servers the account can already post in, which by definition have no gate
+    # left to pass. Measured on the live DB: account-a reported 26 needing
+    # verification while in 70 servers it could post in 56 (真 answer: 4), and
+    # account-c reported 63 of 67 while able to post in 51 (真: 16). The
+    # worker card said "26 NEEDS VERIFY" next to "56 CAN POST" out of 70, which
+    # does not even add up, and the census sweep — which selects on can_post
+    # being falsey — was meanwhile reporting 14. Two numbers for one quantity,
+    # and the one on screen was the wrong one.
+    #
+    # TWO DIFFERENT CASES, and an earlier fix wrongly collapsed them.
+    #
+    # The original rule counted any NULL/'' status as "needs verification",
+    # which swept in every server the account can already post in and that
+    # nothing has ever looked at — 47 of them on one account, which is how a
+    # card came to read "63 of 67 need verification" next to "51 can post".
+    #
+    # Blanket-requiring NOT can_post fixed that but broke the opposite case:
+    # can_post comes from the guild-level permission bitfield, which does NOT
+    # encode membership screening, so a server with an explicitly recorded
+    # UNPASSED gate can still report can_post = 1. Measured on the live DB,
+    # that rule hid 22 such servers — 10 gate_pending + 4 gate_incomplete on
+    # one account, 8 gate_pending on another — all of them real work the bot
+    # had already tried and failed. The repair migration in main.py knows this
+    # state exists too: it deliberately only rewrites rows WHERE can_post = 0.
+    #
+    # So: an EXPLICIT unpassed-gate status always counts, whatever can_post
+    # says — the bot recorded that verdict itself. A blank status counts only
+    # when the account has no voice there, since otherwise there is nothing
+    # that needs doing.
+    "((join_status IN ('gate_pending','needs_manual','verify_failed',"
+    "'verify_unreachable','gate_incomplete','verify_quota_blocked')) "
+    "OR (NOT COALESCE(can_post, 0) "
+    "    AND (join_status IS NULL OR join_status = '')))")
 
 # "Confirmed through the gate" — the positive counterpart, using the SAME column, so the
 # three verification buckets PARTITION total_servers exactly:
@@ -1959,17 +2130,145 @@ def _census_counts_by_email() -> dict:
         }
     return out
 
+# Discord's limit is 100 guilds; main.py treats >= SERVER_CAP_NEAR as "close
+# enough that a refusal is believable". Same number here so the panel and the
+# bot cannot disagree about which accounts are full.
+_SERVER_CAP_NEAR = 95
+
+
+def _at_cap(email: str, census: dict, snap: dict) -> bool:
+    """Is this account still unable to join anything?
+
+    TWO SOURCES, BECAUSE NEITHER IS ENOUGH ALONE.
+
+    The handover record says Discord refused this account at its guild cap. It
+    is written at the moment of the refusal, so it is the only thing that is
+    right immediately -- the census is a snapshot taken every few minutes and
+    can still read 95 for an account that is already full. That lag is the
+    "reaching max 100 servers and still showing 95 servers" report.
+
+    But the record is DURABLE and nothing clears it, while the condition is not
+    permanent: an account that was handed over at 98 guilds and has since been
+    kicked from thirty of them can join again. Showing CAP there would be a
+    worse lie than the stale number, because it reads as "this account is
+    finished".
+
+    So: the record is believed unless the census clearly contradicts it -- a
+    known count below _SERVER_CAP_NEAR. An uncounted account (census_at None)
+    contradicts nothing, so the record stands.
+    """
+    if (email or '').strip().lower() not in (snap.get('capped') or set()):
+        return False
+    if not census.get('last_census'):
+        return True
+    return int(census.get('total_servers') or 0) >= _SERVER_CAP_NEAR
+
+
+def _capped_emails() -> set:
+    """Emails that have hit Discord's ~100-guild cap, in ONE query.
+
+    The marker is the durable `handover:<email>` key main.py writes once
+    _handover_at_server_cap resolves (see its get_config guard) -- the same fact
+    that stops the account being fed any more invites.
+
+    It is needed because the SERVERS column alone cannot express it. The census
+    is a snapshot taken every few minutes, so an account Discord has already
+    refused at 100 guilds still renders whatever the last sweep counted. That is
+    exactly the mismatch the owner reported -- "reaching max 100 servers and
+    still showing 95 servers" -- and no arithmetic on a stale count can fix it.
+    The number stays honest about what was counted; this flag says what Discord
+    decided.
+
+    Degrades to an empty set when app_config is unreadable, so a panel that
+    cannot reach the table shows no cap rather than a wrong one.
+    """
+    out = set()
+    try:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT key FROM app_config WHERE key LIKE 'handover:%'").fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return out
+    for (key,) in rows:
+        addr = str(key or '')[len('handover:'):].strip().lower()
+        if addr:
+            out.add(addr)
+    return out
+
+
 _GUILD_COLS = ('guild_id', 'guild_name', 'can_post', 'is_owner', 'member_count',
                'online_count', 'join_status', 'features', 'updated_at')
 
 _EMAIL_RE = re.compile(r'^[^\s@<>"\']{1,64}@[^\s@<>"\']{1,255}$')
 
 
+class _PooledConn:
+    """One long-lived read connection, handed out with a close() that does not close.
+
+    Every helper here follows the same shape: open a connection, run one SELECT,
+    close it in a finally. That is correct but expensive — and not because of
+    the queries. Opening a connection is cheap; the FIRST table read on a fresh
+    one is not, because SQLite re-reads the schema and re-attaches the WAL
+    index. On this project's USB-attached SSD that costs ~10 ms per connection
+    against ~0.01 ms on a warm one.
+
+    One dashboard tick builds the per-account snapshot three times across
+    /status, /stats and /workers, which came to 36 fresh connections and a
+    measured 680 ms of blocking I/O every 3 seconds. None of it touched the
+    bot — the API is its own process and WAL readers never block the writer —
+    but it is all synchronous work on the aiohttp event loop, so every other
+    request queued behind it, including the Stop button.
+
+    Reusing one connection removes the per-connection cost entirely. It is safe
+    here because this process does all of its SQLite work on the single asyncio
+    thread; the lock is belt-and-braces for any future executor use, and
+    check_same_thread=False is what permits that. Read-only by convention: the
+    writer is main.py, in its own process, under WAL.
+    """
+
+    __slots__ = ('_c',)
+
+    def __init__(self, conn):
+        self._c = conn
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def close(self):
+        """No-op: the pooled connection outlives every caller's finally block."""
+
+
+_pool_conn = None
+_pool_lock = threading.Lock()
+
+
 def _connect():
-    """Short-lived read connection to the SAME db main.py uses (path from Config via
-    _db.db_path — never hardcoded)."""
+    """A reusable read connection to the SAME db main.py uses (path from Config
+    via _db.db_path — never hardcoded).
+
+    Callers still `close()` theirs; that is a no-op on the shared handle. If the
+    connection is ever found broken it is dropped and rebuilt on the next call,
+    so a corrupted handle cannot wedge the API.
+    """
+    global _pool_conn
     import sqlite3
-    return sqlite3.connect(_db.db_path, timeout=30)
+    with _pool_lock:
+        if _pool_conn is not None:
+            try:
+                _pool_conn.execute('SELECT 1').fetchone()
+                return _PooledConn(_pool_conn)
+            except Exception:
+                try:
+                    _pool_conn.close()
+                except Exception:
+                    pass
+                _pool_conn = None
+        _pool_conn = sqlite3.connect(_db.db_path, timeout=30,
+                                     check_same_thread=False)
+        return _PooledConn(_pool_conn)
 
 
 def _clean_email(email: str) -> str:

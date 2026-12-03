@@ -271,6 +271,53 @@ async def _settle(page, ms: int = 450):
         await asyncio.sleep(ms / 1000.0)
 
 
+# How often a wait re-checks what it is waiting for. Small on purpose: the cost of a
+# tick is one cheap DOM read, and the cost of a long tick is the panel sitting there
+# finished while we sleep.
+_POLL_MS = 250
+
+
+async def _wait_for(page, cond, budget_ms: int, *, step_ms: int = _POLL_MS) -> bool:
+    """Poll `cond` (an async predicate) until it is true, or `budget_ms` elapses.
+    Returns whether it came true. Never raises: a predicate that throws counts as
+    not-yet.
+
+    WHY EVERY WAIT IN THE ADD PATH IS ONE OF THESE. The owner's report — "why is it so
+    slow on adding wtf … there should be no cooldown or only time waiting for
+    appearing that item" — is this file sitting on fixed `_settle(page, N)` pauses
+    while the panel had already moved on. Each of those N values is kept here as the
+    CEILING, so the slow case is never worse than it was, and the normal case returns
+    on the first tick instead of serving the whole sentence."""
+    deadline = time.monotonic() + max(budget_ms, 0) / 1000.0
+    while True:
+        try:
+            if await cond():
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        await _settle(page, step_ms)
+
+
+def _phase_start() -> list:
+    """[run start, last mark] for the per-phase timings recorded in `steps`."""
+    t = time.monotonic()
+    return [t, t]
+
+
+def _phase(ph: list, steps: list, label: str) -> None:
+    """Record how long the phase just finished took, and the running total.
+
+    The 2026-12-03 05:09:32 handover took 3m45s and the log could not say where a
+    second of it went. One line per phase makes the next one answerable without a
+    stopwatch, and makes a regression obvious."""
+    now = time.monotonic()
+    steps.append('timing: %s %dms (total %dms)'
+                 % (label, int((now - ph[1]) * 1000), int((now - ph[0]) * 1000)))
+    ph[1] = now
+
+
 async def _reveal_card(page):
     """The login card starts dimmed (opacity:.25, blurred) and animates to full
     opacity on hover/focus. Move the mouse over it and focus it before interacting,
@@ -329,14 +376,17 @@ async def _click_by_text(page, text, *, exact=False, role=None, timeout=4000,
                         pass
                     await _settle(page, 250)
                 await el.click(timeout=timeout)
-                await _settle(page, 400)
                 if verify is None:
+                    await _settle(page, 400)
                     return True
-                try:
-                    if await verify():
-                        return True
-                except Exception:
-                    pass
+                # Poll the caller's predicate instead of pausing 400ms and asking once.
+                # A React screen that needed 600ms used to read as "the click did not
+                # work", costing a whole extra retry round (another click, another
+                # pause) for a click that had in fact landed — slower AND less
+                # reliable. The budget is the old pause plus what that retry would
+                # have spent anyway.
+                if await _wait_for(page, verify, 1600):
+                    return True
             except Exception:
                 continue
         await _settle(page, 400)
@@ -412,6 +462,21 @@ async def _find_passcode_input(page):
         except Exception:
             continue
     return None
+
+
+async def _gate_or_console(page) -> bool:
+    """The panel has rendered something we can act on — the access-code gate or the
+    signed-in console. This is what the flat pause after every page.goto(BOMBA_URL)
+    was really waiting for, so it is now waited for by name."""
+    try:
+        if await _console_ready(page):
+            return True
+    except Exception:
+        pass
+    try:
+        return (await _find_passcode_input(page)) is not None
+    except Exception:
+        return False
 
 
 async def _close_tab(page):
@@ -522,6 +587,13 @@ async def _briefing_present(page) -> bool:
     return await _text_present(page, _BRIEFING_RE, timeout=500)
 
 
+async def _gone(page, pat) -> bool:
+    """True once `pat` is no longer on screen. What the fixed 700ms pause after each
+    SKIP BRIEFING / SKIP INTRO / ENTER COMMAND CENTER click was actually waiting for:
+    the overlay going away. It usually goes in well under 700ms."""
+    return not await _text_present(page, pat, timeout=250)
+
+
 async def _intro_overlay_present(page) -> bool:
     """True if EITHER intro state (or a FOLLOW UP REQUIRED toast) is on screen."""
     return (await _text_present(page, _INTRO_ANY_RE, timeout=500)
@@ -530,66 +602,140 @@ async def _intro_overlay_present(page) -> bool:
 
 # Close the ✕ on each "FOLLOW UP REQUIRED" toast. Scoped to the toast card itself so we
 # never click an unrelated button: we find the card holding the heading, then the small
-# close control inside it (text ✕ / × / x, or an aria-label naming close/dismiss).
+# close control inside it.
+#
+# WHY THE MATCH IS SHAPE-BASED AND NOT TEXT-BASED — read out of the site's own bundle,
+# FollowUpBanner--Usgx40m.js, which is the component that renders this toast:
+#
+#     e.jsx("button", {onClick: p, style: {background:"rgba(255,255,255,0.06)",
+#           border:"1px solid rgba(255,255,255,0.1)", borderRadius:"999px",
+#           width:"22px", height:"22px", display:"flex", … padding:0, flexShrink:0},
+#           children: e.jsx(k, {style:{width:12,height:12}})})      // k = lucide <X/>
+#
+# That button has NO text of its own, NO aria-label, NO title and NO class — it is a
+# 22×22 round ICON button whose only child is a lucide <svg>, sitting at the card's
+# top-right (its parent row is display:flex; justify-content:space-between). The old
+# matcher demanded a button whose own text was ✕/×/x or whose aria-label said
+# close|dismiss, and the locator fallback only tried button[aria-label*=close|dismiss]
+# and [class*="toast"] button — the real control satisfies none of those, so nothing
+# could ever close this toast. Every audit run then reported the intro "stuck" and
+# wrote a screenshot: 29 bomba_intro_stuck_*.png piled up on 2026-12-03 alone.
+#
+# So: inside the card holding the FOLLOW UP REQUIRED heading, accept an ICON-ONLY
+# button (no own text, contains an <svg>) and, when there are several, take the one
+# nearest the card's TOP-RIGHT corner — where the component puts it. The explicit
+# text / aria-label / title matches are kept first, for the day the markup grows one.
+# The chosen control is tagged data-bomba-toast-close so Python can fall back to a
+# real mouse press on that very element.
 _TOAST_CLOSE_JS = r'''(() => {
   const CLOSE_RE = /^[✕✖×╳xX]$/;
-  const targets = [];
+  for (const el of document.querySelectorAll('[data-bomba-toast-close]')) {
+    el.removeAttribute('data-bomba-toast-close');
+  }
+  const cards = [];
   for (const el of document.querySelectorAll('*')) {
     const own = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('');
     if (!/FOLLOW UP REQUIRED/i.test(own)) continue;
     let p = el;
-    for (let k = 0; k < 6 && p; k++) {
-      const btns = [...p.querySelectorAll('button,[role="button"]')];
-      const x = btns.find(b => {
-        const t = (b.textContent || '').trim();
-        const al = b.getAttribute('aria-label') || '';
-        return CLOSE_RE.test(t) || /close|dismiss/i.test(al);
-      });
-      if (x) { targets.push(x); break; }
+    for (let k = 0; k < 8 && p; k++) {
+      if (p.querySelector && p.querySelector('button,[role="button"]')) { cards.push(p); break; }
       p = p.parentElement;
     }
   }
+  const pick = (card) => {
+    const btns = [...card.querySelectorAll('button,[role="button"]')];
+    const labelled = btns.find(b => {
+      const t = (b.textContent || '').trim();
+      const al = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '');
+      return CLOSE_RE.test(t) || /close|dismiss/i.test(al);
+    });
+    if (labelled) return labelled;
+    // The real one: no text of its own, an <svg> inside (the lucide X).
+    const icons = btns.filter(b => !(b.textContent || '').trim() && b.querySelector('svg'));
+    if (!icons.length) return null;
+    const cr = card.getBoundingClientRect();
+    let best = null, bestD = Infinity;
+    for (const b of icons) {
+      const r = b.getBoundingClientRect();
+      const d = Math.hypot(cr.right - r.right, r.top - cr.top);   // distance to top-right
+      if (d < bestD) { bestD = d; best = b; }
+    }
+    return best;
+  };
   let clicked = 0; const seen = new Set();
-  for (const x of targets) {
-    if (seen.has(x)) continue; seen.add(x);
+  for (const card of cards) {
+    const x = pick(card);
+    if (!x || seen.has(x)) continue;
+    seen.add(x);
+    try { x.setAttribute('data-bomba-toast-close', '1'); } catch (e) {}
     try { x.click(); clicked++; } catch (e) {}
   }
   return clicked;
 })();'''
 
+# One heading element per toast, so this is the toast count.
+_TOAST_COUNT_JS = r'''(() => {
+  let n = 0;
+  for (const el of document.querySelectorAll('*')) {
+    const own = [...el.childNodes].filter(t => t.nodeType === 3).map(t => t.textContent).join('');
+    if (/FOLLOW UP REQUIRED/i.test(own)) n++;
+  }
+  return n;
+})();'''
+
+
+async def _toast_count(page) -> int:
+    """How many FOLLOW UP REQUIRED toasts are on screen (they stack). -1 if the page
+    could not be read at all. Never raises."""
+    try:
+        return int(await page.evaluate(_TOAST_COUNT_JS) or 0)
+    except Exception:
+        return -1
+
 
 async def _close_followup_toasts(page) -> int:
-    """Dismiss every FOLLOW UP REQUIRED toast (they stack). Returns how many were
-    closed. Done FIRST, because a toast sits above the intro panel's SKIP INTRO /
-    ENTER COMMAND CENTER buttons and would swallow that click."""
+    """Dismiss every FOLLOW UP REQUIRED toast (they stack). Returns how many actually
+    went away. Done FIRST, because a toast sits above the intro panel's SKIP INTRO /
+    ENTER COMMAND CENTER buttons and would swallow that click.
+
+    Every pass is VERIFIED against the toast count rather than against "we clicked
+    something": the card animates out over ~0.3s and marks itself read (the handler
+    does PUT /notifications/{id}/read, so a closed toast does not come back on the
+    component's 10s poll). The old loop counted clicks it never checked, so it
+    reported toasts closed that were still on screen."""
     total = 0
     for _ in range(6):
-        if not await _text_present(page, _TOAST_RE, timeout=400):
+        before = await _toast_count(page)
+        if before <= 0:
             break
         n = 0
         try:
             n = int(await page.evaluate(_TOAST_CLOSE_JS) or 0)
         except Exception:
             n = 0
-        if not n:
-            # Locator fallback for an aria-labelled close control.
-            for sel in ('button[aria-label*="close" i]', 'button[aria-label*="dismiss" i]',
-                        '[class*="toast"] button'):
+        if n:
+            await _settle(page, 600)          # the exit transition is 0.3s
+            after = await _toast_count(page)
+            if after < before:
+                total += before - after
+                continue
+        # The programmatic click did not take (React can re-render the node out from
+        # under it). Press the control the JS tagged — same element, real mouse.
+        try:
+            loc = page.locator('[data-bomba-toast-close]')
+            for i in range(min(await loc.count(), 4)):
                 try:
-                    loc = page.locator(sel)
-                    for i in range(min(await loc.count(), 4)):
-                        try:
-                            if await loc.nth(i).is_visible():
-                                await loc.nth(i).click(timeout=1200)
-                                n += 1
-                                await _settle(page, 200)
-                        except Exception:
-                            continue
+                    if await loc.nth(i).is_visible():
+                        await loc.nth(i).click(timeout=1500)
+                        await _settle(page, 400)
                 except Exception:
                     continue
-        if not n:
-            break
-        total += n
+        except Exception:
+            pass
+        after = await _toast_count(page)
+        if after >= before:
+            break                              # nothing is moving — stop retrying
+        total += before - after
         await _settle(page, 300)
     return total
 
@@ -621,12 +767,12 @@ async def _dismiss_intro(page, steps: list):
         if await _click_by_text(page, re.compile(r'SKIP BRIEFING', re.I),
                                 role='button', retries=1, timeout=2500):
             done.append('SKIP BRIEFING')
-            await _settle(page, 700)
+            await _wait_for(page, lambda: _gone(page, _BRIEFING_RE), 700)
             continue
         if await _click_by_text(page, re.compile(r'SKIP BRIEFING', re.I),
                                 retries=1, timeout=2000):
             done.append('SKIP BRIEFING')
-            await _settle(page, 700)
+            await _wait_for(page, lambda: _gone(page, _BRIEFING_RE), 700)
             continue
         break
 
@@ -635,11 +781,11 @@ async def _dismiss_intro(page, steps: list):
         if await _click_by_text(page, re.compile(r'SKIP INTRO', re.I), role='button',
                                 retries=2, timeout=2500, hover_first=True):
             done.append('SKIP INTRO')
-            await _settle(page, 700)
+            await _wait_for(page, lambda: _gone(page, _INTRO_ANY_RE), 700)
         elif await _click_by_text(page, re.compile(r'SKIP INTRO', re.I),
                                   retries=1, timeout=2000):
             done.append('SKIP INTRO')
-            await _settle(page, 700)
+            await _wait_for(page, lambda: _gone(page, _INTRO_ANY_RE), 700)
     if (not any(d.startswith('SKIP INTRO') for d in done)
             and await _text_present(page, re.compile(r'ENTER COMMAND CENTER', re.I),
                                     timeout=500)):
@@ -647,11 +793,11 @@ async def _dismiss_intro(page, steps: list):
                                 role='button', retries=2, timeout=2500,
                                 hover_first=True):
             done.append('ENTER COMMAND CENTER (SKIP INTRO absent)')
-            await _settle(page, 700)
+            await _wait_for(page, lambda: _gone(page, _INTRO_ANY_RE), 700)
         elif await _click_by_text(page, re.compile(r'ENTER COMMAND CENTER', re.I),
                                   retries=1, timeout=2000):
             done.append('ENTER COMMAND CENTER (SKIP INTRO absent)')
-            await _settle(page, 700)
+            await _wait_for(page, lambda: _gone(page, _INTRO_ANY_RE), 700)
 
     # 4) A late toast can arrive after the panel closes — one more cheap sweep.
     closed_late = await _close_followup_toasts(page)
@@ -660,10 +806,20 @@ async def _dismiss_intro(page, steps: list):
 
     if done:
         steps.append('intro: dismissed — ' + '; '.join(done))
-    elif await _intro_overlay_present(page):
+    elif await _text_present(page, _INTRO_ANY_RE, timeout=500):
         steps.append('intro: an intro overlay is present but no SKIP BRIEFING / '
                      'SKIP INTRO / ENTER COMMAND CENTER control could be clicked')
         await _save_shot(page, 'intro_stuck', steps)
+    elif await _text_present(page, _TOAST_RE, timeout=400):
+        # A leftover FOLLOW UP REQUIRED toast and nothing else is NOT a stuck intro.
+        # Its portal (FollowUpBanner--Usgx40m.js) is fixed at top: 64px + safe-area,
+        # left:50%, translateX(-50%), with pointer-events:none on the container — it is
+        # a 380px card centred BELOW the top bar, so it never covers the FLEET chip in
+        # that bar. Treating it as a stuck overlay is what wrote a bomba_intro_stuck
+        # screenshot on every audit run (the newest of them shows a fully loaded,
+        # logged-in console with FLEET 16 · 100% plainly clickable behind the toast).
+        steps.append('intro: only a FOLLOW UP REQUIRED toast is left — it is centred '
+                     'below the top bar and does not cover the FLEET chip, continuing')
     else:
         steps.append('intro: none shown (already on console)')
 
@@ -896,24 +1052,26 @@ async def _email_already_present(page, email: str, steps: list) -> bool:
                 break
         except Exception:
             continue
-    if search is not None:
-        try:
-            await search.click(timeout=2000)
-            await search.fill('')
-            await search.type(email, delay=25)
-            await _settle(page, 900)
-        except Exception:
-            pass
+    if search is not None and not await _apply_fleet_filter(page, search, email):
+        # Same verified filter the audit uses (fill(), value read back). A filter that
+        # will not take means the list is unfiltered, and an unfiltered list renders
+        # nobody's address — so say so rather than letting it read as "safe to add".
+        steps.append('duplicate-check: the fleet search box would not take this '
+                     'address — the list below is unfiltered, so a miss here is not '
+                     'evidence of absence')
 
     # Positive structural signal: an account CARD (has the "N servers" marker) whose
     # text contains this email. Ignores the search box value and any "no results" echo.
-    present = await _email_in_fleet_cards(page, email)
+    # Polled rather than read once after a flat 900ms pause: a card that mounts in
+    # 200ms used to cost the full 900 anyway, and one that mounts in 1.0s used to read
+    # as "not present" — the wrong answer AND the slow one.
+    present = await _wait_for_fleet_card(page, email, 900)
 
     # Clear the search box so a subsequent add sees the full UI.
     if search is not None:
         try:
             await search.fill('')
-            await _settle(page, 300)
+            await _settle(page, _POLL_MS)
         except Exception:
             pass
     if present:
@@ -1075,22 +1233,108 @@ async def _recovery_progress_present(page) -> bool:
     return await _text_present(page, _RECOVERY_PROGRESS_RE, timeout=500)
 
 
+async def _press_dialog_button(page, pat) -> bool:
+    """Click a REAL <button>/[role=button] whose text matches `pat`. Returns True only
+    if a click was actually dispatched. Never raises.
+
+    Deliberately NOT _click_by_text: that helper falls back to page.get_by_text(), and
+    BOTH recovery variants spell their own button's label out in the instructions they
+    render — "…then tap DONE, RECOVER (no need to check your inbox)" and "…then tap
+    TRY AGAIN below", each wrapped in a <strong>. A text-first locator clicks that
+    <strong>, nothing happens, and the helper returns True because it has no way to
+    tell. An honest failure would become a false success, which is worse."""
+    locs = []
+    try:
+        locs.append(page.get_by_role('button', name=pat))
+        locs.append(page.locator('button, [role="button"]').filter(has_text=pat))
+    except Exception:
+        return False
+    for loc in locs:
+        try:
+            el = loc.first
+            if await el.count() == 0:
+                continue
+            try:
+                await el.scroll_into_view_if_needed(timeout=1500)
+            except Exception:
+                pass
+            try:
+                await el.hover(timeout=1500)
+            except Exception:
+                pass
+            await el.click(timeout=4000)
+            await _settle(page, 400)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def _recovery_action_took(page, email: str, budget_ms: int = 4000) -> bool:
+    """True once the recovery dialog has stopped offering an action button — i.e. the
+    press landed. Never raises.
+
+    Read out of the panel's own bundles, because "I clicked something" is not evidence
+    that anything happened:
+      * DO THIS FIRST (DashboardHome-*.js): DONE, RECOVER runs Bt(account), which sets
+        the recovering id; the dialog then renders a spinner ("RECOVERING…",
+        "Recovering now. This can take a minute.") INSTEAD of the 4 steps and the
+        button row, and clears itself (Be(null)) in its finally block.
+      * DISCORD RATE-LIMITED (EmailAccountWizard-*.js): TRY AGAIN runs k(null) — which
+        unmounts the whole rate-limit panel — and then re-submits the connect.
+    Either way the action button is gone afterwards. While it is still sitting there,
+    the click did not land."""
+    deadline = time.monotonic() + max(budget_ms, 0) / 1000.0
+    while True:
+        d = await _detect_recovery_dialog(page, email)
+        if not d.get('present') or not d.get('action'):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await _settle(page, 400)
+
+
 async def _click_recovery_action(page, email: str, steps: list) -> bool:
     """Click the recovery dialog's action button — whichever of DONE, RECOVER /
-    TRY AGAIN / RECOVER is present and enabled (never hard-coded, never Dismiss).
-    The detector's reported label is tried first; the full set follows as fallbacks."""
-    d = await _detect_recovery_dialog(page, email)
-    order = []
-    if d.get('present') and d.get('action') and d['action'] in _RECOVERY_ACTION_PATS:
-        order.append(d['action'])
-    for lbl in _RECOVERY_ACTION_ORDER:
-        if lbl not in order:
-            order.append(lbl)
-    for label in order:
-        pat = _RECOVERY_ACTION_PATS[label]
-        if await _click_by_text(page, pat, role='button', retries=2, hover_first=True):
-            steps.append(f'recover: clicked recovery action "{label}"')
+    TRY AGAIN / RECOVER is present and enabled (never hard-coded, never Dismiss /
+    CANCEL). The detector's reported label is tried first; the rest follow.
+
+    Two passes, because on the DO THIS FIRST variant the control that bears the word
+    RECOVER on an account CARD is the one that OPENS this dialog (onClick: Be(account)
+    in DashboardHome-*.js) — so a press that merely re-surfaces the dialog is not a
+    failure, it is progress, and the second pass presses the dialog's own button.
+
+    Every exit appends a step line: this function's silence is exactly what made the
+    2026-12-03 04:45 handover impossible to diagnose from bot.log."""
+    for attempt in (1, 2):
+        d = await _detect_recovery_dialog(page, email)
+        if not d.get('present'):
+            steps.append(f'recover: no recovery dialog on screen to act on '
+                         f'(pass {attempt}/2)')
+            return False
+        if not d.get('action'):
+            steps.append('recover: the recovery dialog is up but offers no enabled '
+                         'action button — it is already in its working state, so the '
+                         'recovery is under way')
             return True
+        order = [d['action']] + [l for l in _RECOVERY_ACTION_ORDER if l != d['action']]
+        pressed_any = False
+        for label in order:
+            pat = _RECOVERY_ACTION_PATS.get(label)
+            if pat is None or not await _press_dialog_button(page, pat):
+                continue
+            pressed_any = True
+            if await _recovery_action_took(page, email):
+                steps.append(f'recover: clicked recovery action "{label}" — the dialog '
+                             f'moved on (closed, or switched to its working state)')
+                return True
+            steps.append(f'recover: pressed "{label}" (pass {attempt}/2) but the dialog '
+                         f'did not move on — trying the next label')
+        if not pressed_any:
+            steps.append(f'recover: the dialog reports action="{d.get("action")}" but '
+                         f'no matching button could be pressed (pass {attempt}/2)')
+    steps.append('recover: every recovery action label was tried on both passes and the '
+                 'dialog never moved on')
     return False
 
 
@@ -1347,12 +1591,38 @@ _JS_FINAL_ADD = r'''(mark) => {
     const body = (document.body.innerText || '');
     const busy = /adding account|validating token with discord|registering account|connecting to discord gateway|running smart onboarding/i
         .test(body);
-    // This wizard step is full-screen and its wording appears nowhere else in
-    // the panel, so the PAGE is a sound scope on its own. The fleet modal's own
-    // "+ ADD ACCOUNT" opener lives in a view that never renders "Give this
-    // account a nickname" or "Token secured", so it can never be reached here.
+    // "IT CAN NEVER BE REACHED HERE" WAS WRONG, AND IT IS WHY THIS FROZE.
+    //
+    // The old comment argued that because this wizard step is full-screen and
+    // its wording appears nowhere else, the page is a sound scope and the
+    // fleet modal's own "+ ADD ACCOUNT" opener could not be matched. The
+    // opener is not UNMOUNTED when the wizard opens, only COVERED — it keeps
+    // its offsetParent and a 127x33 box, so vis() passes it, and it sits
+    // EARLIER in the DOM, so `break` on the first match took it every time.
+    //
+    // Measured on the owner's own stuck page (2026-12-03, bombanything.com
+    // with the wizard on "03 / 03 — ACCOUNT INFO"), both buttons present:
+    //   #1  x=1271 y=331  127x33   class=""            elementFromPoint ->
+    //         DIV "Give this account a nickname…"   <- the overlay, NOT it
+    //   #2  x=679  y=723  482x40   class="btn-primary" elementFromPoint ->
+    //         itself
+    // The code pressed #1 three times (add_clicks < 3), each a no-op on a
+    // covered node, then polled until the deadline. That is the freeze: the
+    // field filled, "Token secured", and ADD ACCOUNT never pressed.
+    //
+    // The discriminator is a HIT TEST, not the DOM order and not the text:
+    // whatever the user's own click would land on at the button's centre must
+    // be the button itself. Candidates are collected and ranked rather than
+    // taken first-come, and the hit test decides.
     const onStep = STEP.test(body);
-    let found = null;
+    const hits = (b) => {
+        const r = b.getBoundingClientRect();
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) return false;
+        const top = document.elementFromPoint(cx, cy);
+        return !!top && (top === b || b.contains(top));
+    };
+    const cands = [];
     for (const b of document.querySelectorAll(
             'button, [role="button"], input[type="submit"]')) {
         if (!vis(b)) continue;
@@ -1371,9 +1641,22 @@ _JS_FINAL_ADD = r'''(mark) => {
             }
             if (!ok) continue;
         }
-        found = b;
-        break;
+        cands.push(b);
     }
+    // Scroll each candidate into view before hit-testing it: elementFromPoint
+    // answers about the VIEWPORT, so a button below the fold would hit-test as
+    // covered purely for being off-screen.
+    let found = null;
+    for (const b of cands) {
+        try { b.scrollIntoView({ block: 'center' }); } catch (_) {}
+        if (hits(b)) { found = b; break; }
+    }
+    // Nothing hit-tested clean (an animating overlay, a transform, a browser
+    // that will not answer elementFromPoint). Take the LAST candidate rather
+    // than the first: the wizard mounts above the fleet modal, so in DOM order
+    // its button comes after the opener — the opposite of what the old `break`
+    // on the first match picked.
+    if (!found && cands.length) found = cands[cands.length - 1];
     if (found && mark) {
         try { found.scrollIntoView({ block: 'center' }); } catch (_) {}
         found.setAttribute('data-bomba-final-add', '1');
@@ -1407,6 +1690,14 @@ async def _final_add_account_step(page) -> dict:
         return await page.evaluate(_JS_FINAL_ADD, False)
     except Exception:
         return {'present': False, 'busy': False, 'label': ''}
+
+
+async def _add_step_moved_on(page) -> bool:
+    """True once the final ACCOUNT INFO step has reacted to its ADD ACCOUNT press —
+    either the ADDING ACCOUNT checklist is running, or the step is gone. Replaces a
+    flat 2.5s sleep that was waiting for exactly this and nothing else."""
+    d = await _final_add_account_step(page)
+    return bool(d.get('busy')) or not d.get('present')
 
 
 async def _click_final_add_account(page) -> bool:
@@ -1768,7 +2059,11 @@ async def _wait_until_added(page, email, baseline_total, deadline, steps: list,
             if await _click_final_add_account(page):
                 steps.append('add: final wizard step "ACCOUNT INFO" was waiting on its '
                              f'ADD ACCOUNT button — pressed it ({add_clicks}/3)')
-                await asyncio.sleep(2.5)
+                # Wait for the press to show, not for 2.5 seconds. The wizard either
+                # starts its ADDING ACCOUNT checklist (busy) or leaves the step
+                # altogether; both say the press landed, and both usually happen in a
+                # few hundred ms. 2500 stays as the ceiling.
+                await _wait_for(page, lambda: _add_step_moved_on(page), 2500)
             else:
                 steps.append('add: final ADD ACCOUNT button was detected but could not '
                              'be pressed')
@@ -1825,7 +2120,11 @@ async def _wait_until_added(page, email, baseline_total, deadline, steps: list,
             deadline = loop.time() + 120
             steps.append('wait: deadline reached while RECOVERY PROGRESS still active — '
                          'granting a one-time 120s grace extension (active work, not a hang)')
-        await _settle(page, 2000)
+        # Poll resolution, not a cooldown. At 2000ms an account card that mounted a
+        # tick after the last read sat there unnoticed for up to two seconds, every
+        # time; the loop body's own reads already cost a few hundred ms, so this still
+        # runs about once a second and finds the card as soon as it exists.
+        await _settle(page, 600)
 
     # Honest timeout: report what was and was not observed. We return 'added' ONLY on
     # the structural card signal above, never on a count bump or a success word alone.
@@ -1844,18 +2143,115 @@ async def _wait_until_added(page, email, baseline_total, deadline, steps: list,
     return 'timeout'
 
 
-async def _handle_do_this_first(page, email, logout_discord, steps: list):
+async def _mail_body_ready(inbox) -> bool:
+    """True once the opened Discord mail's body has painted a link we can act on — a
+    reset link or a direct login/verify button. The flat pause after opening the mail
+    row was waiting for this render and nothing else."""
+    pat = re.compile(r'(reset\s*password|log\s*in|login|verify|confirm|authorize)', re.I)
+    try:
+        frames = list(inbox.frames)
+    except Exception:
+        return False
+    for fr in frames:
+        try:
+            if await fr.get_by_role('link', name=pat).count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _discord_login_ready(page) -> bool:
+    """True once discord.com/login has rendered the form we need — the email field or
+    the "Forgot your password?" control. Live-checked 2026-12-03: the field is
+    input[name="email"] (type=text) and the link is a visible span inside a clickable
+    ancestor, with no interstitial in front of either."""
+    try:
+        if await page.locator('input[name="email"], input[type="email"]').count() > 0:
+            return True
+    except Exception:
+        pass
+    return await _text_present(page, re.compile(r'forgot your password', re.I),
+                               timeout=250)
+
+
+def _inbox_before_action(dlg: dict) -> bool:
+    """Does this recovery variant need the inbox worked BEFORE its button is pressed?
+
+    Yes for DISCORD RATE-LIMITED / TRY AGAIN — its own step 4 is "Check your inbox,
+    set a new password, then tap TRY AGAIN below", and the button re-submits the
+    connect (`k(null), Ie({preventDefault(){}})` in EmailAccountWizard-*.js), so the
+    panel re-tests credentials that must already be the new ones.
+
+    No for DO THIS FIRST / DONE, RECOVER — that dialog says in so many words "(no need
+    to check your inbox)" and runs the recovery server-side itself (Bt(account) in
+    DashboardHome-*.js). Pressing it first is what that variant is for, and it is the
+    one path already seen working, so it is left exactly as it was."""
+    if not (dlg or {}).get('present'):
+        return False
+    action = str(dlg.get('action') or '')
+    title = str(dlg.get('title') or '')
+    if _RECOVERY_ACTION_PATS['TRY AGAIN'].search(action):
+        return True
+    return bool(re.search(r'RATE[-\s]?LIMITED', title, re.I))
+
+
+async def _handle_do_this_first(page, email, logout_discord, steps: list,
+                                inbox_first=None):
     """Step 8 — the recovery dialog in EITHER wording (DO THIS FIRST or RATE-LIMITED
     THE PASSWORD RESET). Log out of Discord FIRST (caller callback), then do the 4
     manual steps (open discord.com/login, type the email with the PASSWORD LEFT EMPTY,
-    click "Forgot your password?"), then return to the panel and click the recovery
-    action button — whichever of DONE, RECOVER / TRY AGAIN / RECOVER this variant shows
-    (never hard-coded, never Dismiss).
+    click "Forgot your password?"), then click the recovery action button — whichever
+    of DONE, RECOVER / TRY AGAIN / RECOVER this variant shows (never hard-coded, never
+    Dismiss).
 
-    Returns (triggered: bool, trigger_time: float). `trigger_time` is the wall-clock
-    epoch captured the instant before "Forgot your password?" is clicked — the GMX
-    freshness guard rejects any Discord mail older than it, so an OLD reset email
-    already in the inbox is never mistaken for the one we just triggered."""
+    Returns (triggered: bool, trigger_time: float, inbox_result: dict|None).
+    `trigger_time` is the wall-clock epoch captured the instant before "Forgot your
+    password?" is clicked — the GMX freshness guard rejects any Discord mail older
+    than it, so an OLD reset email already in the inbox is never mistaken for the one
+    we just triggered. It is stamped at the same point whatever order the rest runs
+    in.
+
+    THE INBOX STEP'S PLACE DEPENDS ON THE VARIANT, because the two dialogs ask for
+    different things in their own step 4:
+
+      DO THIS FIRST          "Come back here and tap DONE, RECOVER
+                              (no need to check your inbox)"
+      DISCORD RATE-LIMITED   "Check your inbox, set a new password, then tap
+                              TRY AGAIN below"
+
+    and TRY AGAIN is not a "carry on" button: in EmailAccountWizard-*.js its handler
+    is `k(null), Ie({preventDefault(){}})` — it clears the panel and RE-SUBMITS the
+    connect, i.e. the panel re-tests the credentials there and then. Pressing it
+    before the password has actually been changed just re-runs the login that already
+    failed, which is what the 2026-12-03 05:13 run did: TRY AGAIN landed, the panel
+    went back to work, and the handover still timed out with no fleet card. So for
+    that variant `inbox_first(trigger_time)` — the caller's GMX branch — runs BETWEEN
+    the Discord steps and the press, and its result is handed back so the caller does
+    not run it twice. For DO THIS FIRST nothing changes: the panel says it does the
+    inbox part itself, and that variant was verified working.
+
+    THE DISCORD HALF RUNS IN ITS OWN TAB, and this is the whole fix. The recovery
+    dialog is plain React state in the panel's bundles — DashboardHome-*.js holds the
+    DO THIS FIRST variant in `const [rr, Be] = useState(null)` (opened only by a button
+    on the account's own card, cleared by CANCEL or a backdrop click), and
+    EmailAccountWizard-*.js holds the DISCORD RATE-LIMITED variant inline in the wizard
+    behind `const [je, k] = useState(null)`, inside a portal that resets every field it
+    owns when it re-opens. NOTHING restores either from the server. This function used
+    to run page.goto(discord.com/login) and page.goto(bombanything.com) on the PANEL's
+    own tab, which is a full reload: measured live on 2026-12-03, a fleet modal that
+    read open before the round trip read closed immediately after and was still closed
+    2.5s later, while the same trip taken in a second tab left it open. So the dialog
+    the bot came back to click was always gone, _click_recovery_action found nothing,
+    and this returned triggered=False — every time. It is not flaky: in the logs the
+    recovery path has never once completed (the 2026-12-01 05:17 handover that
+    "succeeded" never raised a recovery dialog at all), and 2026-12-03 04:45:27 →
+    04:46:01 is exactly this round trip failing.
+
+    Every branch appends a `recover:` step line, and giving up also writes a screenshot
+    (tags: recover_discord_stuck, recover_no_action). The old code reported nothing on
+    any Discord-side failure and nothing on the give-up, so bot.log could not say which
+    of the four steps had not landed."""
     import time as _time
     trigger_time = 0.0
     # 1) Log out of Discord first — the caller owns the session.
@@ -1869,19 +2265,55 @@ async def _handle_do_this_first(page, email, logout_discord, steps: list):
     else:
         steps.append('recover: no logout callback provided — proceeding logged-in (may fail)')
 
-    # 2) The 4 manual steps in OUR tab: open discord.com/login, type email, leave
-    #    password empty, click "Forgot your password?".
+    # 2) The 4 manual steps, in a SECOND TAB: open discord.com/login, type email, leave
+    #    password empty, click "Forgot your password?". The panel tab is not touched.
+    dtab, own_tab = None, False
     try:
-        await page.goto(DISCORD_LOGIN_URL, timeout=30000)
-        await _settle(page, 1500)
+        ctx = getattr(page, 'context', None)
+        if ctx is not None:
+            dtab = await ctx.new_page()
+            own_tab = True
+            steps.append('recover: opened a second tab for the Discord steps — the '
+                         'panel tab keeps the dialog mounted')
+    except Exception as e:
+        steps.append(f'recover: could not open a second tab ({type(e).__name__})')
+        dtab = None
+    if dtab is None:
+        dtab = page
+        steps.append('recover: no second tab available — using the panel tab, which '
+                     'RELOADS the panel and drops the dialog (expect the action button '
+                     'to be gone below)')
+
+    discord_ok = False
+    try:
+        await dtab.goto(DISCORD_LOGIN_URL, timeout=30000)
+        # Wait for the login form itself (live-checked: input[name="email"] plus the
+        # "Forgot your password?" control), not for a flat 1.5s.
+        await _wait_for(dtab, lambda: _discord_login_ready(dtab), 1500)
+        landed = ''
+        try:
+            landed = (dtab.url or '').split('?')[0]
+        except Exception:
+            pass
+        # A redirect away from /login means the logout did not take and Discord dropped
+        # us into the app — the reset cannot be requested from there.
+        if landed and '/login' not in landed:
+            steps.append(f'recover: Discord did not stay on the login page (landed on '
+                         f'{landed}) — the session is probably still signed in')
+        else:
+            steps.append('recover: opened discord.com/login')
         # Email field — type the email; the PASSWORD FIELD MUST BE LEFT EMPTY. The reset
         # must be requested with the password blank (Forgot your password?), NOT after a
         # login attempt, so we never type the password and clear it if anything pre-filled.
+        # Live-checked 2026-12-03: the field is input[name="email"] (type=text, NOT
+        # type=email), visible, with no interstitial in front of it.
         filled_email = False
+        found_field = False
         for sel in ('input[name="email"]', 'input[type="email"]', 'input[type="text"]'):
             try:
-                el = page.locator(sel).first
+                el = dtab.locator(sel).first
                 if await el.count() > 0 and await el.is_visible():
+                    found_field = True
                     await el.click(timeout=2000)
                     await el.fill('')
                     await el.type(email, delay=25)
@@ -1895,42 +2327,111 @@ async def _handle_do_this_first(page, email, logout_discord, steps: list):
                 continue
         # Confirm the password field is EMPTY (clear only if something pre-populated it).
         try:
-            pw = page.locator('input[type="password"]').first
+            pw = dtab.locator('input[type="password"]').first
             if await pw.count() > 0:
                 pv = await pw.input_value()
                 if pv:
                     await pw.fill('')
+                    steps.append('recover: cleared a pre-filled Discord password field '
+                                 '(the reset must be requested with it EMPTY)')
         except Exception:
             pass
         if filled_email:
             steps.append('recover: Discord email filled, password left EMPTY — requesting reset')
+        elif found_field:
+            steps.append('recover: the Discord email field was found but the address did '
+                         'not stick (password still left EMPTY)')
         else:
-            steps.append('recover: could not confirm the Discord email field was filled '
-                         '(password still left EMPTY)')
-        await _settle(page, 400)
+            steps.append('recover: no Discord email field on the page — the login form '
+                         'never rendered (interstitial / captcha / redirect?)')
+        await _settle(dtab, 400)
         # Capture the trigger time the instant before requesting the reset — this is
         # the freshness floor the GMX branch uses to ignore older Discord mail.
         trigger_time = _time.time()
-        if await _click_by_text(page, re.compile(r'forgot your password', re.I), retries=3):
+        # Live-checked: "Forgot your password?" is a visible <span> inside a clickable
+        # ancestor; both get_by_text and the button/[role=button]/a filter find it.
+        if await _click_by_text(dtab, re.compile(r'forgot your password', re.I), retries=3):
             steps.append('recover: clicked "Forgot your password?" on Discord')
+            discord_ok = filled_email
         else:
-            steps.append('recover: could not find "Forgot your password?" link')
+            steps.append('recover: could not find or click "Forgot your password?" on '
+                         'Discord — no reset was requested')
     except Exception as e:
         steps.append(f'recover: Discord manual steps failed ({type(e).__name__})')
 
-    # 3) Back to the panel tab and click the recovery action button — whichever of
-    #    DONE, RECOVER / TRY AGAIN / RECOVER this variant presents (never hard-coded).
-    try:
-        await page.goto(BOMBA_URL, timeout=30000)
-        await _settle(page, 1500)
-    except Exception:
-        pass
-    # The dialog may need re-surfacing; _click_recovery_action still tries each label.
+    if not discord_ok:
+        # Distinctly tagged so the Discord half and the panel half are told apart.
+        await _save_shot(dtab, 'recover_discord_stuck', steps)
+
+    # 3) Back on the panel tab — which has NOT navigated, so the dialog is still there.
+    if own_tab:
+        try:
+            await dtab.close()
+        except Exception:
+            pass
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+        await _settle(page, 600)
+    else:
+        try:
+            await page.goto(BOMBA_URL, timeout=30000)
+            await _wait_for(page, lambda: _gate_or_console(page), 1500)
+            steps.append('recover: navigated the panel tab back to the panel')
+        except Exception as e:
+            steps.append(f'recover: could not return to the panel ({type(e).__name__})')
+
+    # Say what is actually on screen BEFORE clicking, so a lost dialog is named as such
+    # instead of being reported as "no button found".
+    dlg = {}
+    _dlg_deadline = time.monotonic() + 6.0   # the wizard re-renders asynchronously
+    while True:
+        dlg = await _detect_recovery_dialog(page, email)
+        if dlg.get('present') and dlg.get('action'):
+            break
+        if time.monotonic() >= _dlg_deadline:
+            break
+        await _settle(page, _POLL_MS)
+    if not dlg.get('present'):
+        steps.append('recover: the recovery dialog is GONE from the panel tab — it is '
+                     'React state with no server restore, so something reloaded or '
+                     'dismissed the panel while the Discord steps ran')
+    elif not dlg.get('hasEmail'):
+        steps.append('recover: a recovery dialog is on screen but it is scoped to a '
+                     'different account — not acting on it')
+    else:
+        steps.append(f'recover: recovery dialog still up after the Discord steps '
+                     f'(variant="{dlg.get("title")}", action="{dlg.get("action")}")')
+
+    # The inbox step, for the variant whose own step 4 asks for it BEFORE the press
+    # (see the docstring: TRY AGAIN re-submits the connect, so the new password has to
+    # exist by then). The trigger_time stamped above is passed through unchanged, so
+    # the freshness guard still ignores any Discord mail older than our reset request.
+    inbox_result = None
+    if inbox_first is not None and _inbox_before_action(dlg):
+        steps.append('recover: this variant re-tests the credentials when its button '
+                     'is pressed, so the inbox step runs FIRST — reading the reset '
+                     'mail and setting the new password before pressing it')
+        try:
+            inbox_result = await inbox_first(trigger_time)
+        except Exception as e:
+            inbox_result = None
+            steps.append(f'recover: the inbox step raised ({type(e).__name__}) — '
+                         'pressing the action anyway')
+        if inbox_result is not None:
+            steps.append('recover: inbox step done before the press (resolved=%s, '
+                         'password changed=%s)'
+                         % (bool(inbox_result.get('resolved')),
+                            bool(inbox_result.get('new_password'))))
+
     if await _click_recovery_action(page, email, steps):
-        return True, trigger_time
+        return True, trigger_time, inbox_result
     steps.append('recover: no recovery action button (DONE, RECOVER / TRY AGAIN / '
-                 'RECOVER) found after the manual steps')
-    return False, trigger_time
+                 'RECOVER) could be pressed after the manual steps — giving up this '
+                 'attempt')
+    await _save_shot(page, 'recover_no_action', steps)
+    return False, trigger_time, inbox_result
 
 
 async def _gmx_branch(email, open_inbox, trigger_time, steps: list) -> dict:
@@ -1973,7 +2474,11 @@ async def _gmx_branch(email, open_inbox, trigger_time, steps: list) -> dict:
     opened = False
     for task in ('reset', 'verify'):
         js = _row_js(task, trigger_time)
-        for _attempt in range(12):  # ~ up to a minute for a slow-arriving mail
+        # Same ~30s ceiling per subject as the old 12 x 2500ms, but re-read four times
+        # as often: the mail arrives when it arrives, and the point of this loop is to
+        # notice it, not to pace it.
+        _mail_deadline = time.monotonic() + 30.0
+        while True:
             await _dismiss_gmx_popups(inbox)
             hit = False
             only_stale = False
@@ -1995,13 +2500,16 @@ async def _gmx_branch(email, open_inbox, trigger_time, steps: list) -> dict:
                 # A matching mail exists but it is older than trigger_time — wait for the
                 # fresh one rather than clicking the stale leftover.
                 logger.info('[Bomba] %s: waiting for the fresh Discord %s mail to arrive', email, task)
-            await _settle(inbox, 2500)
+            if time.monotonic() >= _mail_deadline:
+                break
+            await _settle(inbox, 600)
         if opened:
             break
     if not opened:
         steps.append('gmx: no fresh Discord mail found in the inbox (freshness guard)')
         return result
-    await _settle(inbox, 1800)
+    # Wait for the mail BODY to carry a link we can act on, not for a flat 1.8s.
+    await _wait_for(inbox, lambda: _mail_body_ready(inbox), 1800)
 
     # Prefer a direct login / verify / confirm button (fast login) — leave password alone.
     fast_pat = re.compile(r'(log\s*in|login|verify|confirm|authorize|open\s*discord)', re.I)
@@ -2024,7 +2532,9 @@ async def _gmx_branch(email, open_inbox, trigger_time, steps: list) -> dict:
     # (raw-JS + native locators across the mail-body frame).
     reset_pat = re.compile(r'reset\s*password', re.I)
     reset_clicked = False
-    for _attempt in range(10):  # the mail body renders a beat after the row is clicked
+    for _attempt in range(32):  # the mail body renders a beat after the row is clicked
+        # 32 x 500ms keeps the old 10 x 1600ms ceiling (~16s) at three times the
+        # resolution, so the link is followed as soon as the body paints.
         for fr in inbox.frames:
             try:
                 r = await fr.evaluate('''(() => {
@@ -2056,13 +2566,27 @@ async def _gmx_branch(email, open_inbox, trigger_time, steps: list) -> dict:
                 continue
         if reset_clicked:
             break
-        await _settle(inbox, 1600)
+        await _settle(inbox, 500)
     if not reset_clicked:
         steps.append('gmx: neither a login button nor a reset link found in the mail')
         return result
 
-    # The reset link opens a Discord reset tab (often a NEW page in the inbox's context).
-    await _settle(inbox, 2500)
+    # The reset link opens a Discord reset tab (often a NEW page in the inbox's
+    # context). Wait for that tab to exist, not for a flat 2.5s.
+    _pages_before = 0
+    try:
+        _pages_before = len([p for p in inbox.context.pages if not p.is_closed()])
+    except Exception:
+        pass
+
+    async def _reset_tab_open():
+        try:
+            return len([p for p in inbox.context.pages
+                        if not p.is_closed()]) > _pages_before
+        except Exception:
+            return False
+
+    await _wait_for(inbox, _reset_tab_open, 2500)
     new_password = _generate_password()
     ctx = inbox.context
     reset_pages = [inbox]
@@ -2176,10 +2700,13 @@ async def handover_account_to_panel(
 
     try:
         logger.info('[Bomba] handover starting for %s', email)
+        # Phase timings go into `steps`. See _phase.
+        ph = _phase_start()
         # Step 1 — open the panel in our tab.
         try:
             await page.goto(BOMBA_URL, timeout=45000)
-            await _settle(page, 1200)
+            # Wait for the panel to render the gate or the console, not for 1.2s.
+            await _wait_for(page, lambda: _gate_or_console(page), 1200)
             steps.append('open: navigated to bombanything.com')
         except Exception as e:
             steps.append(f'open: navigation failed ({type(e).__name__})')
@@ -2189,6 +2716,7 @@ async def handover_account_to_panel(
         if not await _login(page, access_code, steps):
             return _result(False, 'login_failed', 'access-code login did not clear the gate')
         logger.info('[Bomba] logged in for %s', email)
+        _phase(ph, steps, 'open+login')
 
         # Step 3 — dismiss intro.
         await _dismiss_intro(page, steps)
@@ -2196,6 +2724,7 @@ async def handover_account_to_panel(
         # Step 4 — open the fleet modal.
         if not await _open_fleet(page, steps):
             return _result(False, 'fleet_unreachable', 'could not open the FLEET modal')
+        _phase(ph, steps, 'intro+fleet')
 
         # Step 5 — duplicate check FIRST.
         if await _email_already_present(page, email, steps):
@@ -2209,6 +2738,7 @@ async def handover_account_to_panel(
                            'email (matched on a card, not a page-wide text search)')
 
         # Step 6 — add the account.
+        _phase(ph, steps, 'duplicate-check')
         baseline_total = await _account_count(page)
         if not await _open_add_form(page, steps):
             return _result(False, 'form_failed', 'could not open the + Add Account form')
@@ -2219,6 +2749,7 @@ async def handover_account_to_panel(
         # a recovery dialog covers the form before/at the moment of the connect click).
         connect = await _submit_connect(page, email, steps)
         logger.info('[Bomba] submitted Add Account for %s — waiting for success', email)
+        _phase(ph, steps, 'add-form+submit')
 
         # Step 7 — wait for real success (or a recovery dialog). If the submit already
         # surfaced the recovery dialog (or one was blocking the connect), skip straight
@@ -2231,6 +2762,7 @@ async def handover_account_to_panel(
                                                   steps, out=wait_out)
         if wait_out.get('discord_password'):
             discord_password = wait_out['discord_password']
+        _phase(ph, steps, 'wait-for-connect')
 
         if wait_status == 'added':
             logger.info('[Bomba] %s successfully added to the panel', email)
@@ -2247,23 +2779,53 @@ async def handover_account_to_panel(
             # logout, manual steps (email in, password EMPTY, Forgot your password?), then
             # click the variant's action button (DONE, RECOVER / TRY AGAIN / RECOVER).
             # Capture the reset-request time so the GMX branch ignores older mail.
-            triggered, trigger_time = await _handle_do_this_first(page, email, logout_discord, steps)
+            # The inbox step is handed in as a callback because WHERE it belongs
+            # depends on the dialog variant: the RATE-LIMITED one re-submits the
+            # connect when its TRY AGAIN is pressed, so the new password has to exist
+            # before that press (see _inbox_before_action). DO THIS FIRST is unchanged
+            # — it runs after, exactly as it did.
+            async def _inbox_step(_tt):
+                return await _gmx_branch(email, open_inbox, _tt, steps)
+
+            triggered, trigger_time, branch = await _handle_do_this_first(
+                page, email, logout_discord, steps, inbox_first=_inbox_step)
+            _phase(ph, steps, 'recovery-dialog')
             if not triggered:
                 return _result(False, 'recover_required',
                                'recovery dialog appeared; manual reset could not be completed')
 
-            # Step 9 — GMX branch to finish via the inbox (the bot's own tab).
-            branch = await _gmx_branch(email, open_inbox, trigger_time, steps)
+            # Step 9 — GMX branch to finish via the inbox (the bot's own tab), unless
+            # the variant already needed it run before the button press.
+            if branch is None:
+                branch = await _gmx_branch(email, open_inbox, trigger_time, steps)
+                _phase(ph, steps, 'inbox')
             if branch.get('new_password'):
                 new_password = branch['new_password']
 
             # After recovery, wait once more for the panel to show success.
             # Give it a fresh, bounded window within the overall deadline.
             post_deadline = min(deadline, loop.time() + 180)
+            # DO NOT reload the panel here just because the old code did. Now that the
+            # Discord steps happen in their own tab, this tab is still showing the
+            # wizard with the recovery it just started ("Recovering now. This can take
+            # a minute. Leave this open." — DashboardHome-*.js), and a goto() is a full
+            # reload that throws that state away exactly like the bug this fixes. Only
+            # navigate when the tab is genuinely off the panel.
             try:
-                await page.goto(BOMBA_URL, timeout=30000)
-                await _settle(page, 1200)
-                await _open_fleet(page, steps)
+                on_panel = False
+                try:
+                    on_panel = (page.url or '').startswith(BOMBA_URL)
+                except Exception:
+                    on_panel = False
+                if not on_panel:
+                    await page.goto(BOMBA_URL, timeout=30000)
+                    await _wait_for(page, lambda: _gate_or_console(page), 1200)
+                    await _open_fleet(page, steps)
+                elif await _recovery_progress_present(page):
+                    steps.append('recover: the panel is still working the recovery — '
+                                 'leaving the tab alone (a reload would drop it)')
+                else:
+                    await _open_fleet(page, steps)
             except Exception:
                 pass
             # Ordering safeguard (recover -> CONNECT VIA INBOX -> wait): if recovery left
@@ -2287,6 +2849,7 @@ async def handover_account_to_panel(
                                             steps, out=final_out)
             if final_out.get('discord_password'):
                 discord_password = final_out['discord_password']
+            _phase(ph, steps, 'wait-after-recovery')
             if final == 'added':
                 detail = 'account recovered via inbox and added'
                 if new_password:
@@ -2311,6 +2874,50 @@ async def handover_account_to_panel(
         logger.info('[Bomba] handover finished for %s (tab closed)', email)
 
 
+async def _hard_reload(page) -> bool:
+    """Reload the panel bypassing the HTTP cache (the Shift+Reload a human does).
+
+    WHY THE AUDIT NEEDS IT. The owner diagnosed this from the outside: an
+    account added minutes earlier read as "not on the panel" from the audit,
+    repeatedly, in either order and with the card wait raised to 8s — while
+    every stage of the same check answered True once the list had been
+    filtered. The card is not slow to mount; the LIST ITSELF is stale. The
+    panel is an SPA that serves its fleet from a cached payload, so a browser
+    that loaded it from cache never had the new account in it at all, and no
+    amount of waiting was going to make it appear.
+
+    `ignoreCache` on Page.reload is the CDP form of Shift+Reload, so the panel
+    re-fetches instead of re-rendering what it already had.
+
+    Returns True when the reload actually happened.
+    """
+    try:
+        cdp = await page.context.new_cdp_session(page)
+    except Exception:
+        cdp = None
+    if cdp is not None:
+        try:
+            await cdp.send('Page.reload', {'ignoreCache': True})
+            await _settle(page, 1200)
+            return True
+        except Exception:
+            pass
+        finally:
+            try:
+                await cdp.detach()
+            except Exception:
+                pass
+    # No CDP (another client holds it): a cache-busting query is the next best
+    # thing — same effect on the payload, one extra navigation.
+    try:
+        import time as _t
+        await page.goto(f'{BOMBA_URL}?_={int(_t.time() * 1000)}', timeout=45000)
+        await _settle(page, 1200)
+        return True
+    except Exception:
+        return False
+
+
 async def _fleet_search_box(page):
     """The fleet modal's "Search N accounts…" input, or None. Never raises.
 
@@ -2328,6 +2935,99 @@ async def _fleet_search_box(page):
     return None
 
 
+# How long to let the filtered fleet list re-render before calling an account absent.
+# HOW LONG A FLEET CARD IS GIVEN TO MOUNT AFTER THE FILTER IS APPLIED.
+#
+# Was 2500. Measured on the owner's live panel (18 accounts) on 2026-12-03: an
+# account that HAD been added minutes earlier, and whose card is plainly there
+#
+#   account-b @…  ·  95 servers  <address>
+#
+# came back "not on the panel (… no account card rendered it within 2500ms)"
+# from the audit, repeatedly, in either order — while the same account answered
+# True from every stage of the same check when the list had already been
+# filtered once: raw matcher True, _email_in_fleet_cards True,
+# _apply_fleet_filter True, _wait_for_fleet_card True. So the card is found;
+# 2500ms from a COLD filter is simply not enough for it on a list this size.
+# The list is virtualised, so a card further down mounts later, and the fleet
+# only grows.
+#
+# This is a wait for something to APPEAR, not a cooldown: it returns the
+# instant the card is there (the agent measured one at 61ms after fill()), so
+# raising the ceiling costs nothing on the common path and only buys patience
+# on the slow one. A false "absent" is not harmless — it is how an account
+# already registered on the panel keeps being worked by the bot.
+_FLEET_CARD_WAIT_MS = 3000
+
+
+async def _apply_fleet_filter(page, search, email: str) -> bool:
+    """Put `email` in the fleet modal's search box and CONFIRM the box is holding it.
+    Never raises; False means the filter did not take.
+
+    THE FILTER IS LOAD-BEARING, not a convenience. Verified against the live panel on
+    2026-12-03: the fleet list renders an account's email address ONLY on the single
+    card the filter has narrowed to. Filtering by '@', by 'a', by 'e' or by '.' — each
+    of which matches all 16 registered accounts — leaves exactly ONE email address in
+    the entire DOM, and an UNFILTERED list is the same; the other cards show only the
+    avatar letter, the Discord username and the "@handle · N servers" line. So a scan
+    of an unfiltered list finds no email for anybody and reads back as "none of these
+    accounts are on the panel" — a confident wrong answer in the one direction the
+    caller acts on. The old code typed inside `try: … except Exception: pass`, so a
+    search box that was missing, covered or not yet interactive produced exactly that
+    answer with nothing in the log to show for it."""
+    try:
+        await search.click(timeout=2000)
+    except Exception:
+        pass
+    want = (email or '').strip().lower()
+    for _ in range(2):
+        # fill() first, NOT type(delay=…). Measured on the live panel: setting a 36
+        # character address by typing costs ~1300ms and finds the card at 1308ms;
+        # fill() costs ~50ms and finds the same card at 61ms, with the box holding
+        # exactly the same value and the list filtered exactly the same way. The
+        # per-character typing was pure cost, once per account, in both the duplicate
+        # check and the audit. type() stays as the fallback for a control that only
+        # reacts to real key events.
+        try:
+            await search.fill('')
+            await search.fill(email)
+        except Exception:
+            try:
+                await search.type(email, delay=20)
+            except Exception:
+                return False
+        await _settle(page, 250)
+        try:
+            got = ((await search.input_value()) or '').strip().lower()
+        except Exception:
+            return False
+        if got == want:
+            return True
+    return False
+
+
+async def _wait_for_fleet_card(page, email: str,
+                               budget_ms: int = _FLEET_CARD_WAIT_MS) -> bool:
+    """Poll for the filtered account card instead of reading the DOM once after a
+    fixed pause. Never raises.
+
+    The old step typed the address, slept a flat 900ms and took whatever was on screen
+    as the final answer. The fleet list is virtualized and re-renders asynchronously
+    (the matching card has to mount, and the panel expands it to show the address), so
+    a render that landed at 1.0s read as "not on the panel" — a false absence, and a
+    false absence is the expensive direction: the account is left to run a full session
+    the panel is already running for it. Polling returns the moment the card mounts
+    (usually sooner than the old flat sleep) and only spends the whole budget on a
+    genuine miss."""
+    deadline = time.monotonic() + max(budget_ms, 0) / 1000.0
+    while True:
+        if await _email_in_fleet_cards(page, email):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await _settle(page, 250)
+
+
 async def audit_fleet_membership(page, emails, access_code: str = '', *,
                                  timeout_sec: float = 180) -> dict:
     """Batch membership audit: which of `emails` are ALREADY registered on the panel?
@@ -2342,17 +3042,23 @@ async def audit_fleet_membership(page, emails, access_code: str = '', *,
     filled email input). The search box is CLEARED after every email so a stale filter
     can never make the next email look absent.
 
+    The filter itself is checked, not assumed. The list only ever renders the address
+    of the one card it has been narrowed to (see _apply_fleet_filter), so "I could not
+    filter" and "this account is not registered" look identical in the DOM — and the
+    old code could not tell them apart because it typed inside a bare except/pass. A
+    filter that will not take is now a FAILURE of the whole audit, not N absences.
+
     NEVER raises. Returns:
         {'ok': bool, 'present': [...], 'absent': [...], 'checked': int,
          'detail': str, 'steps': [...]}
 
     SAFETY-CRITICAL DIRECTION: callers disable the accounts in 'present'. Therefore
     any failure — Playwright missing, no access code, panel unreachable, login
-    rejected, fleet modal would not open, timeout, or an unexpected exception —
-    returns ok=False with 'present' EMPTY and EVERY email in 'absent', i.e. treated
-    as UNKNOWN / not-present. A panel we could not read must never cause an account
-    to be disabled. There is no code path that returns ok=False with a non-empty
-    'present' list.
+    rejected, fleet modal would not open, the modal's search box missing or refusing
+    an address, timeout, or an unexpected exception — returns ok=False with 'present'
+    EMPTY and EVERY email in 'absent', i.e. treated as UNKNOWN / not-present. A panel
+    we could not read must never cause an account to be disabled. There is no code
+    path that returns ok=False with a non-empty 'present' list.
 
     This function does NOT close `page` — the caller owns the tab.
     """
@@ -2389,7 +3095,7 @@ async def audit_fleet_membership(page, emails, access_code: str = '', *,
         # Step 1 — open the panel (same as the handover).
         try:
             await page.goto(BOMBA_URL, timeout=45000)
-            await _settle(page, 1200)
+            await _wait_for(page, lambda: _gate_or_console(page), 1200)
             steps.append('open: navigated to bombanything.com')
         except Exception as e:
             steps.append(f'open: navigation failed ({type(e).__name__})')
@@ -2416,21 +3122,25 @@ async def audit_fleet_membership(page, emails, access_code: str = '', *,
                              f'account(s) unchecked')
                 return _fail('audit timed out before every account was checked')
 
+            # The filter is not optional — see _apply_fleet_filter. An unfiltered list
+            # renders nobody's address, so a filter we could not apply would turn every
+            # remaining account into a confident "absent". Abort the audit instead:
+            # ok=False keeps 'present' empty, and the run continues untouched.
             search = await _fleet_search_box(page)
-            if search is not None:
-                try:
-                    await search.click(timeout=2000)
-                    await search.fill('')
-                    await search.type(email, delay=25)
-                    await _settle(page, 900)
-                except Exception:
-                    pass
+            if search is None:
+                steps.append('audit: the FLEET modal is open but has no search box — '
+                             'aborting rather than reading an unfiltered list')
+                return _fail('fleet search box not found — the list cannot be filtered')
+            if not await _apply_fleet_filter(page, search, email):
+                steps.append(f'audit: {email} → the search box would not take this '
+                             f'address — aborting instead of calling it absent')
+                return _fail('could not apply the fleet search filter')
 
-            # _email_in_fleet_cards does not raise, but a defensive guard keeps one
-            # unreadable row from aborting the whole audit — and an unreadable row
-            # reads as ABSENT (never present), which is the safe direction.
+            # _wait_for_fleet_card / _email_in_fleet_cards do not raise, but a
+            # defensive guard keeps one unreadable row from aborting the whole audit —
+            # and an unreadable row reads as ABSENT (never present), the safe direction.
             try:
-                hit = await _email_in_fleet_cards(page, email)
+                hit = await _wait_for_fleet_card(page, email)
             except Exception as e:
                 hit = False
                 steps.append(f'audit: {email} → check failed ({type(e).__name__}) — '
@@ -2438,12 +3148,11 @@ async def audit_fleet_membership(page, emails, access_code: str = '', *,
 
             # ALWAYS clear the filter, hit or miss — a leftover query would filter the
             # next email's card out of the list and read as "absent".
-            if search is not None:
-                try:
-                    await search.fill('')
-                    await _settle(page, 300)
-                except Exception:
-                    pass
+            try:
+                await search.fill('')
+                await _settle(page, _POLL_MS)
+            except Exception:
+                pass
 
             checked += 1
             if hit:
@@ -2451,7 +3160,70 @@ async def audit_fleet_membership(page, emails, access_code: str = '', *,
                 steps.append(f'audit: {email} → PRESENT (a fleet account card renders it)')
             else:
                 absent.append(email)
-                steps.append(f'audit: {email} → not on the panel')
+                steps.append(f'audit: {email} → not on the panel (search box accepted '
+                             f'the address, no account card rendered it within '
+                             f'{_FLEET_CARD_WAIT_MS}ms)')
+
+        # A MISS ON A CACHED LIST IS NOT EVIDENCE OF ABSENCE.
+        #
+        # The panel serves its fleet from a cached payload, so a browser that
+        # loaded the page from cache can be reading a list that predates the
+        # account entirely — which is how an account added minutes earlier read
+        # as absent, in either order, even with the card wait raised to 8s. One
+        # cache-bypassing reload and a re-check of ONLY the absentees settles
+        # it. Costs nothing when everything was found, which is the normal case.
+        #
+        # WRAPPED IN ITS OWN try: this runs AFTER every account has a verdict,
+        # so it can only ever UPGRADE an absent to a present. Letting it raise
+        # would hand the exception to the function's outer handler, which turns
+        # the whole audit into ok=False and throws away verdicts that were
+        # already correct — a retry turning a good answer into no answer.
+        try:
+          if absent:
+            steps.append(f'audit: {len(absent)} account(s) read as absent — reloading '
+                         f'the panel past its cache and checking those again')
+            if await _hard_reload(page) and await _open_fleet(page, steps):
+                _still: list = []
+                for email in list(absent):
+                    # EVERY EXIT SAYS WHY. The first version of this loop fell
+                    # out of both guards below in silence, so a re-check that
+                    # never actually checked anything looked identical in the
+                    # log to one that checked and found nothing — which is
+                    # exactly what the 06:19 run produced: the reload line, the
+                    # modal line, and then nothing per account at all.
+                    search = await _fleet_search_box(page)
+                    if search is None:
+                        _still.append(email)
+                        steps.append('audit: after the reload the FLEET modal has no '
+                                     'search box — cannot re-check, keeping "absent"')
+                        continue
+                    if not await _apply_fleet_filter(page, search, email):
+                        _still.append(email)
+                        steps.append(f'audit: after the reload the search box would not '
+                                     f'take {email} — cannot re-check, keeping "absent"')
+                        continue
+                    try:
+                        hit2 = await _wait_for_fleet_card(page, email)
+                    except Exception:
+                        hit2 = False
+                    try:
+                        await search.fill('')
+                        await _settle(page, _POLL_MS)
+                    except Exception:
+                        pass
+                    if hit2:
+                        present.append(email)
+                        steps.append(f'audit: {email} → PRESENT after the reload — the '
+                                     f'first read was of a stale, cached fleet list')
+                    else:
+                        _still.append(email)
+                absent = _still
+            else:
+                steps.append('audit: could not reload the panel — leaving the absent '
+                             'verdicts as they are')
+        except Exception as _re:
+            steps.append(f'audit: the post-reload re-check could not run '
+                         f'({type(_re).__name__}) — keeping the verdicts above')
 
         logger.info('[Bomba] fleet audit done — %d present, %d absent (of %d)',
                     len(present), len(absent), checked)

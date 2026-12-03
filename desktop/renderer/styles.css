@@ -720,6 +720,27 @@ body.has-banner .shell { padding-top: 64px; }
   padding: 3px 10px;
   white-space: nowrap;
 }
+/* SERVERS column: "95 CAP" — the census count plus the fact that Discord has
+   already refused this account at its guild limit. Deliberately quiet (the
+   count is still the headline) but unmistakably a stop sign, so the short
+   number next to it reads as "last counted", not as "still has room". */
+.cap-pill {
+  display: inline-block;
+  margin-left: 6px;
+  vertical-align: middle;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  letter-spacing: .08em;
+  line-height: 1.6;
+  color: var(--gold);
+  background: rgba(245,158,11,.10);
+  border: 1px solid rgba(245,158,11,.28);
+  padding: 0 6px;
+  white-space: nowrap;
+  cursor: help;
+}
+
 .tag[data-tone="accent"] { color: var(--acc-2); background: rgba(16,185,129,.1); border-color: rgba(16,185,129,.15); }
 .tag[data-tone="ok"]     { color: var(--acc-2); background: rgba(16,185,129,.1); border-color: rgba(16,185,129,.15); }
 .tag[data-tone="danger"] { color: var(--red-2);  background: rgba(239,68,68,.1);  border-color: rgba(239,68,68,.18); }
@@ -1602,6 +1623,56 @@ body.is-modal-open { overflow: hidden; }
   word-break: break-word;
   overflow-wrap: anywhere;
 }
+/* The dashboard's inline strip. Same tokens as the full viewer — it IS the same
+   component — but fixed-height and scrollable so it can never push the rest of
+   the dashboard around as lines arrive. */
+.log-view--mini {
+  flex: 0 0 auto;
+  min-height: 0;
+  height: clamp(160px, 24vh, 260px);
+  border-radius: var(--radius-2);
+  scrollbar-gutter: stable;
+}
+@media (max-width: 720px) {
+  .log-view--mini { height: 160px; }
+}
+
+/* Live log inside the BOT STATE card. Separated by a hairline so it reads as
+   part of the card rather than a second panel, and fixed-height so lines
+   arriving can never resize the card under the operator's cursor. */
+.status-card__log {
+  grid-column: 1 / -1;
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-card);
+  min-width: 0;
+}
+.status-card__log-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--sp-2); margin-bottom: var(--sp-2); flex-wrap: wrap;
+}
+.status-card__log-tools { display: flex; align-items: center; gap: var(--sp-2); }
+.status-card__log .log-view--mini { height: clamp(120px, 18vh, 200px); }
+.btn--sm { padding: 4px 10px; font-size: var(--fs-xs); }
+.toggle--sm .toggle__text { font-size: var(--fs-xs); }
+@media (max-width: 720px) {
+  .status-card__log .log-view--mini { height: 120px; }
+}
+
+/* The reason Start is unavailable, stated where the button is rather than left
+   for the operator to guess. */
+.run-gate {
+  display: flex; align-items: center; gap: var(--sp-2);
+  margin: var(--sp-3) 0 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid rgba(245, 158, 11, .35);
+  border-radius: var(--radius-2);
+  background: rgba(245, 158, 11, .08);
+  color: var(--gold);
+  font-size: var(--fs-sm);
+}
+.run-gate .icon { flex: 0 0 auto; }
+
 .log-line {
   display: flex; align-items: baseline; gap: 10px;
   color: var(--text-muted);

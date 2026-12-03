@@ -252,6 +252,28 @@
                 <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>Retry connection</span>
               </button>
             </div>
+
+            <!-- Live log, inside BOT STATE. Shares the Logs screen's buffer and
+                 stream: no second fetch, no second timer, no second
+                 subscription. Fixed height so arriving lines can never move
+                 the card. -->
+            <div class="status-card__log">
+              <div class="status-card__log-head">
+                <span class="status-card__eyebrow">Live log</span>
+                <div class="status-card__log-tools">
+                  <label class="toggle toggle--sm">
+                    <input type="checkbox" id="dashLogFollow" checked />
+                    <span class="toggle__track" aria-hidden="true"><span class="toggle__knob"></span></span>
+                    <span class="toggle__text">Follow</span>
+                  </label>
+                  <button class="btn btn--ghost btn--sm" type="button" data-goto="logs">
+                    <svg class="icon" aria-hidden="true"><use href="#i-logs"></use></svg><span>Open full log</span>
+                  </button>
+                </div>
+              </div>
+              <div class="log-view log-view--mini" id="dashLogView" tabindex="0" role="log"
+                   aria-live="polite" aria-label="Recent bot log"></div>
+            </div>
           </div>
 
           <div class="stat-grid" id="statGrid"></div>
@@ -279,6 +301,7 @@
             </div>
             <div class="worker-grid" id="workerGrid"></div>
           </div>
+
         </section>
 
         <!-- ══════════ Control ══════════ -->
@@ -336,6 +359,11 @@
               </div>
             </fieldset>
 
+            <p class="run-gate" id="runGate" role="status" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+              <span>No account is enabled yet. Turn one on under <strong>Accounts</strong> before starting a run.</span>
+            </p>
+
             <div class="run-bar">
               <div class="run-bar__summary" id="runSummary">—</div>
               <button class="btn btn--primary btn--xl" type="submit" id="btnRunStart">
@@ -343,6 +371,7 @@
               </button>
             </div>
           </form>
+
         </section>
 
         <!-- ══════════ Accounts ══════════ -->

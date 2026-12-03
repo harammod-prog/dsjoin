@@ -449,6 +449,11 @@ function cancelConnectTimeout() {
 
 function applyStatus(status, { connError = null } = {}) {
   if (status) state.status = status;
+  // The Start gate depends on accounts_runnable, which arrives with the status,
+  // so re-evaluate it on every poll rather than only when the form changes.
+  // Enabling an account on the Accounts screen then unblocks Start within one
+  // refresh, with no reload.
+  try { updateRunGate(); } catch { /* control card may not be mounted yet */ }
   const key = connError ? 'error' : stateOf(state.status);
   // "unknown" only ever means: the first poll has not come back yet.
   const pending = key === 'unknown';
@@ -802,12 +807,26 @@ async function refreshDashboard() {
   if (!HAS_BRIDGE || dashLoading) return;
   dashLoading = true;
   try {
-    const [status, stats, workersPayload, progress] = await Promise.all([
+    // /status already CARRIES the fleet totals — api_store documents
+    // status.totals as "identical to /api/stats's totals", and a live
+    // comparison confirms it byte for byte. Asking for both made the API
+    // rebuild the same per-account snapshot twice, ~3 ms of disk per account
+    // each time, every 3 seconds, for an answer it had just computed.
+    //
+    // Measured on this machine: the four-request tick cost 680 ms of blocking
+    // SQLite I/O; status alone is 230 ms. That work is synchronous on the API's
+    // event loop, so everything else queued behind it — including the Stop
+    // button. It never touched the bot (separate process, WAL readers do not
+    // block the writer), but it is why the UI could feel heavy.
+    //
+    // workers is still fetched: its payload is NOT identical to
+    // status.workers_list, so collapsing that one would change behaviour.
+    const [status, workersPayload, progress] = await Promise.all([
       api.get('status'),
-      api.get('stats').catch(() => null),
       api.get('workers').catch(() => null),
       api.get('servers/progress').catch(() => null),
     ]);
+    const stats = status && status.totals ? { totals: status.totals } : null;
     applyStatus(status);
     renderStats(status, stats);
     renderWorkers(listOf(workersPayload, 'workers'), !!(status && status.running));
@@ -984,6 +1003,24 @@ function mountDashboard() {
   if (!dashEls.statGrid.children.length) replaceChildrenWith(dashEls.statGrid, skeletonBlocks(4));
   if (!dashEls.workerGrid.children.length) replaceChildrenWith(dashEls.workerGrid, skeletonBlocks(3));
   if (!dashEls.progress.children.length) replaceChildrenWith(dashEls.progress, skeletonBlocks(2));
+
+  // The inline log strip. initLogs() already registered the live stream at
+  // startup, so the buffer has been filling whatever tab was open — all this
+  // does is bind the element and paint what is already there. seedLogs() is
+  // idempotent (logState.seeded), so this cannot double-fetch the history.
+  dashLogEls.view = $('#dashLogView');
+  dashLogEls.follow = $('#dashLogFollow');
+  if (dashLogEls.follow && !dashLogEls.follow.dataset.bound) {
+    dashLogEls.follow.dataset.bound = '1';
+    dashLogEls.follow.addEventListener('change', () => {
+      if (dashLogEls.follow.checked && dashLogEls.view) {
+        dashLogEls.view.scrollTop = dashLogEls.view.scrollHeight;
+      }
+    });
+  }
+  seedLogs();
+  renderDashLog();
+
   refreshDashboard();
   every(3000, refreshDashboard);
 }
@@ -1010,6 +1047,7 @@ const ctrlEls = {
   summary: $('#runSummary'),
   ipsHint: $('#ipsHint'),
   startBtn: $('#btnRunStart'),
+  gate: $('#runGate'),
 };
 
 function buildStrategyPicker() {
@@ -1071,6 +1109,35 @@ function readRunConfig() {
   return { strategy: selectedStrategy(), num_workers: workerCount(), use_proxies: useProxies() };
 }
 
+/* How many accounts a run could actually dispatch right now.
+   `accounts_runnable` is computed by the API (see _totals) as enabled AND not
+   done AND not deferred AND not disabled — the same count start_bot refuses on,
+   so the button and the server can never disagree.
+   Returns null when the status has not been read yet, which must NOT be treated
+   as "none": blocking Start before the first poll lands would look like a bug. */
+function runnableAccounts() {
+  const s = state.status;
+  if (!s) return null;
+  const n = Number(s.accounts_runnable);
+  return Number.isFinite(n) ? n : null;
+}
+
+/* Start is pointless with nothing enabled: the run would open its browsers,
+   find no account to dispatch and exit seconds later, which reads as a crash.
+   Disable the button and say WHY, rather than letting it fail silently. */
+function updateRunGate() {
+  if (!ctrlEls.startBtn) return;
+  const n = runnableAccounts();
+  const blocked = n === 0;
+  setDisabled(ctrlEls.startBtn, blocked);
+  ctrlEls.startBtn.title = blocked
+    ? 'No account is enabled — enable one on the Accounts screen first'
+    : '';
+  if (ctrlEls.gate) {
+    ctrlEls.gate.hidden = !blocked;
+  }
+}
+
 function updateRunSummary() {
   if (!ctrlEls.summary) return;
   const cfg = readRunConfig();
@@ -1078,6 +1145,7 @@ function updateRunSummary() {
   ctrlEls.summary.textContent =
     `${cfg.num_workers} worker${cfg.num_workers === 1 ? '' : 's'} · strategy ${cfg.strategy} (${strategy ? strategy.title : 'unknown'}) · ` +
     (cfg.use_proxies ? 'proxies from ips.txt' : 'this machine\'s IP');
+  updateRunGate();
 }
 
 async function refreshIpsHint() {
@@ -1350,8 +1418,29 @@ function parseAccountImport(text, existingEmails) {
    has never been censused shows "—" rather than 0, because 0 would read as "in
    no servers" when the truth is "not counted yet". */
 function serverCountCell(acc) {
-  if (!acc || !acc.census_at) return '—';
-  return num(acc.total_servers);
+  if (!acc) return '—';
+  // AT THE CAP IS A FACT ABOUT THE ACCOUNT, NOT ABOUT THE NUMBER.
+  //
+  // The count is a census snapshot, refreshed every few minutes. Discord's
+  // refusal happens the instant the 100th guild is joined, so for the gap
+  // between the two the column read "95" for an account that was already full
+  // and could never join again — which is what the owner saw and reasonably
+  // read as a bug in the count. It isn't: the count is just older than the
+  // refusal. Say both things instead of trying to reconcile them into one
+  // number, and keep showing the real figure rather than rounding it to 100.
+  return acc.census_at ? num(acc.total_servers) : '—';
+}
+
+/** The CAP badge that sits beside the count, or null. A separate node rather
+    than markup in the cell because the cell is set with textContent. */
+function serverCapPill(acc) {
+  if (!acc || !acc.at_server_cap) return null;
+  return el('span.cap-pill', {
+    text: 'CAP',
+    title: 'Discord refused this account at its server cap. It cannot join any more '
+         + 'servers; it has been handed to the Bomba panel, and the bot now only works '
+         + 'through the verifications it still owes.',
+  });
 }
 
 function serverCountTitle(acc) {
@@ -1365,8 +1454,20 @@ function serverCountTitle(acc) {
   if (acc.needs_verification) bits.push(`${num(acc.needs_verification)} still need verification`);
   // Discord's hard limit is 100 guilds per account; at that point it cannot
   // join anything further, which is what triggers the handover to the panel.
-  if (total >= 100) bits.push('AT Discord\'s 100-server cap — it cannot join any more');
-  else if (total >= 95) bits.push(`near Discord's 100-server cap (${100 - total} left)`);
+  //
+  // ASK THE FLAG BEFORE THE ARITHMETIC. `total` is a census snapshot, so it can
+  // still read 95 while Discord is already refusing every join — the "100
+  // reached, 95 shown" report. at_server_cap comes from the handover record,
+  // which is written at the moment of the refusal, so it is the one to trust;
+  // the count only gets to speak when there is no refusal on record.
+  if (acc.at_server_cap) {
+    bits.push(`AT Discord's server cap — it cannot join any more (this count is from the `
+            + `last census and may be a few short of the ${100} Discord refused at)`);
+  } else if (total >= 100) {
+    bits.push('AT Discord\'s 100-server cap — it cannot join any more');
+  } else if (total >= 95) {
+    bits.push(`near Discord's 100-server cap (${100 - total} left)`);
+  }
   return bits.join(' · ');
 }
 
@@ -1469,7 +1570,8 @@ function renderAccounts() {
       // that is in 98 servers and at Discord's cap. api_store carries the real
       // figures (total_servers / can_post / needs_verification) from the
       // account_guilds census.
-      el('td.num', { text: serverCountCell(acc), title: serverCountTitle(acc) }),
+      el('td.num', { text: serverCountCell(acc), title: serverCountTitle(acc) },
+         serverCapPill(acc)),
       el('td.num', { text: acc.census_at ? num(acc.can_post) : '—' }),
       el('td.num', { text: acc.census_at ? num(acc.needs_verification) : '—' }),
       el('td.cell-mono', { text: dash(acc.current_ip) }),
@@ -3506,12 +3608,57 @@ function logIsDuplicate(text) {
   return false;
 }
 
+/* ── The dashboard's inline strip ──────────────────────────────────────────
+   It renders the SAME buffer and the SAME stream as the Logs screen: no second
+   fetch, no second interval, no second subscription. It only ever appends one
+   node per line and keeps at most DASH_LOG_MAX of them, so it cannot grow
+   without bound however long the bot runs. It also writes nothing while the
+   element is off-screen, so the Logs/Accounts/Settings screens pay nothing. */
+const DASH_LOG_MAX = 150;
+const dashLogEls = { view: null, follow: null };
+
+function dashLogAtBottom() {
+  const v = dashLogEls.view;
+  if (!v) return true;
+  return v.scrollHeight - v.scrollTop - v.clientHeight < 24;
+}
+
+function pushDashLogLine(entry) {
+  const v = dashLogEls.view;
+  // offsetParent is null when the element (or an ancestor panel) is hidden —
+  // the cheapest possible "is this even on screen" test, and it keeps the
+  // strip from doing DOM work while another tab is open.
+  if (!v || v.offsetParent === null) return;
+  const stick = (dashLogEls.follow ? dashLogEls.follow.checked : true) && dashLogAtBottom();
+  v.appendChild(logNode(entry));
+  while (v.childElementCount > DASH_LOG_MAX) v.firstElementChild.remove();
+  if (stick) v.scrollTop = v.scrollHeight;
+}
+
+/* Fill the strip from the buffer already in memory — used when the dashboard
+   becomes visible, so it is never blank while lines exist. */
+function renderDashLog() {
+  const v = dashLogEls.view;
+  if (!v) return;
+  const recent = logState.lines.slice(-DASH_LOG_MAX);
+  if (!recent.length) {
+    replaceChildrenWith(v, emptyState('i-logs', 'Waiting for output',
+                                      'Lines appear here as soon as the bot writes them.'));
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const entry of recent) frag.appendChild(logNode(entry));
+  replaceChildrenWith(v, frag);
+  v.scrollTop = v.scrollHeight;
+}
+
 function pushLogLine(raw) {
   const text = String(raw === null || raw === undefined ? '' : raw).replace(/\r?\n$/, '');
   if (!text) return;
   if (logIsDuplicate(text)) return;
   const entry = { text, level: levelOf(text) };
   logState.lines.push(entry);
+  pushDashLogLine(entry);
 
   let trimmed = false;
   while (logState.lines.length > MAX_LOG_LINES) { logState.lines.shift(); trimmed = true; }

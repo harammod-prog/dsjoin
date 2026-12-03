@@ -297,9 +297,42 @@ async function _joinPausedReason() {
 }
 
 let _autoRejoinLast = 0;
+
+// How long a job may make NO progress before it is treated as wedged.
+//
+// A single join can legitimately take minutes: the captcha wait is 90s plus a
+// 60s retry, pacing adds 30-60s after a captcha reject, and the queue
+// backpressure hold is bounded at 2 min. Eight minutes is comfortably past all
+// of that combined, so this can only fire on a job that is genuinely stuck.
+const JOB_STALL_MS = 8 * 60_000;
+
 async function _autoRejoinTick(trigger) {
   try {
-    if (JOB) return;                                    // already joining
+    // A JOB THAT EXISTS BUT IS WEDGED MUST NOT BLOCK JOINING FOREVER.
+    //
+    // This used to be a bare `if (JOB) return;` — "already joining". But JOB
+    // is only nulled by runNext itself, at the end of its chain. If that chain
+    // stalls instead of finishing (a CDP command that never returns, an await
+    // that never settles, a tab that dies mid-flow), JOB stays non-null, this
+    // tick keeps returning early, and the account simply never joins anything
+    // again. Nothing else restarts it, because startJob refuses while a job
+    // exists. The fingerprint is guilds left in state 'joining' forever —
+    // measured on one profile: twelve of them, the oldest 40 HOURS old.
+    //
+    // So: a job is "already joining" only while it is actually advancing.
+    if (JOB) {
+      const _since = Date.now() - (JOB._lastProgressAt || JOB.startedAt || 0);
+      if (_since < JOB_STALL_MS) return;              // genuinely working
+      console.log('[BOMBA auto-rejoin] the running job has not advanced in '
+                  + Math.round(_since / 60000) + ' min — abandoning it and '
+                  + 'starting a fresh one');
+      // Mark it stopped FIRST, so if the old chain ever does resume it exits
+      // instead of acting on a job we have replaced.
+      try { JOB.stopped = true; } catch {}
+      try { if (JOB.discordTabId) await debugDetachSafe(JOB.discordTabId); } catch {}
+      try { stopKeepalive(); } catch {}
+      JOB = null;
+    }
     // JOIN PAUSE. Checked before anything else does work — before the re-auth,
     // before refreshQueueCache, before startJob — so a paused account makes no
     // Bomba calls, no Discord calls and starts no join job at all. Logged once
@@ -1378,6 +1411,10 @@ async function startJob({ items, bomba, token }) {
 // ============================================================================
 async function runNext() {
   if (!JOB) return;
+  // PROGRESS STAMP. _autoRejoinTick reads this to tell a job that is working
+  // from one that has silently wedged — see JOB_STALL_MS. Stamped per
+  // iteration, so it advances once per invite rather than once per job.
+  JOB._lastProgressAt = Date.now();
   // FAST_ABORT_V1 (2026-11-23): also check the persistent abort flag so a
   // stop request from a popup whose sendMessage lost (SW was asleep) is
   // picked up on the very next tick.
@@ -1479,7 +1516,7 @@ async function runNext() {
 
   pushTaskUpdate(item.guild_id, 'joining', '');
   try {
-    const result = await joinOneServer(item.invite_code);
+    const result = await joinOneServer(item.invite_code, item.guild_id);
     if (result.ok) {
       // Queue backpressure — two-tab mode only. If the verifier is falling
       // behind (queue >= 15), hold the adder until the queue drops below 8,
@@ -1550,6 +1587,28 @@ async function runNext() {
           }).catch(() => {});
         }
       } catch {}
+    } else if (result.transient) {
+      // TRANSIENT_REQUEUE_V1 (2026-12-02): the join never actually happened —
+      // Discord's own UI was never in a state to accept one. Charging that to
+      // the invite is what let a wedged tab eat the queue at ~1 invite per 19
+      // seconds AND blacklist each of those servers for 24 hours (popup.js
+      // drops anything marked skipped inside a day). So put it back, at the
+      // END of the queue so the loop still makes progress, with a small
+      // per-item budget so a permanently sick tab cannot spin on one invite.
+      //
+      // Deliberately NOT counted toward _recentOutcomes: a tab that never
+      // rendered says nothing about hCaptcha trust, and letting it vote there
+      // was firing the burn alert on a browser problem.
+      const tries = (JOB._uiRetries = JOB._uiRetries || {});
+      const n = (tries[item.guild_id] = (tries[item.guild_id] || 0) + 1);
+      if (n <= 3) {
+        JOB.queue.push(idx);
+        pushTaskUpdate(item.guild_id, 'queued', result.reason || 'retrying');
+      } else {
+        pushTaskUpdate(item.guild_id, 'skipped', result.reason || 'unknown');
+      }
+      JOB._consecutiveFails++;
+      JOB._lastReason = result.reason || '';
     } else {
       pushTaskUpdate(item.guild_id, 'skipped', result.reason || 'unknown');
       JOB._consecutiveFails++;
@@ -1624,25 +1683,295 @@ async function runNext() {
 }
 
 // ============================================================================
+// DISCORD TAB READINESS — the biggest single cause of "joining is so slow"
+// ============================================================================
+// Measured on a live two-worker run (2026-12-02): worker 1 made 370 join
+// attempts in two hours and joined 18 of them — 5%. 262 of the 352 failures
+// carried ONE reason, "+ button not found", which the code emitted after a
+// single instantaneous probe. The button was not missing because Discord had
+// changed: the adder tab had been sitting at readyState "loading" for minutes
+// on end, so the guild rail had never rendered and the button genuinely was
+// not in the DOM. Sampling the old probe against that tab returned null 25
+// times out of 25; the same probe against the other worker's healthy tab
+// returned a hit 25 times out of 25. The tab was the variable, not the page.
+//
+// The old flow then charged that to the INVITE: marked skipped, queue moves
+// on, roughly one invite spent every 19 seconds. Worse, the popup drops any
+// server marked skipped for 24 HOURS (see popup.js "recently failed (<24h)"),
+// so a wedged tab did not merely waste two hours — it blacklisted 262 servers
+// for a day. That is the whole of "the extension is fast on its own but slow
+// here": it was never joining slowly, it was failing quickly against a tab it
+// could not join from, and burning the queue while it did.
+//
+// Two changes. Wait for the shell and repair the tab if it never comes; and
+// hand the caller a `transient` flag so a UI failure is REQUEUED, not skipped.
+// A sick tab now costs time, never invites.
+
+// ============================================================================
+// KEEP A BACKGROUND TAB BEHAVING LIKE A FOREGROUND ONE
+// ============================================================================
+// Owner report: joining stops whenever the Discord tab is not the one being
+// looked at. Emulation.setFocusEmulationEnabled and Page.setWebLifecycleState
+// were already being set — those cover document.hasFocus() and stop Chrome
+// freezing the page — but NEITHER changes document.visibilityState, which
+// Chrome keeps at 'hidden' for any tab that is not on screen.
+//
+// That matters because Discord reads it. A hidden tab gets deferred renders,
+// paused animation work and fewer DOM updates, so the join flow goes looking
+// for the + button, the invite dialog and the Join button in a UI that has
+// stopped keeping itself current — and finds nothing, or finds it stale.
+//
+// There is no CDP command to override visibility, so patch it in the page:
+// report 'visible' forever and swallow visibilitychange so nothing re-reads
+// the real value. Installed BOTH on the live document and via
+// addScriptToEvaluateOnNewDocument, so it survives the navigations the join
+// flow itself causes.
+const KEEP_VISIBLE_JS = `
+(() => {
+  try {
+    if (window.__bombaVisPatched) return;
+    window.__bombaVisPatched = true;
+    const vis = { configurable: true, get: () => 'visible' };
+    const hid = { configurable: true, get: () => false };
+    Object.defineProperty(document, 'visibilityState', vis);
+    Object.defineProperty(document, 'webkitVisibilityState', vis);
+    Object.defineProperty(document, 'hidden', hid);
+    Object.defineProperty(document, 'webkitHidden', hid);
+    const eat = (e) => { e.stopImmediatePropagation(); };
+    document.addEventListener('visibilitychange', eat, true);
+    document.addEventListener('webkitvisibilitychange', eat, true);
+    // Discord also pauses on window blur; keep that quiet too.
+    window.addEventListener('blur', eat, true);
+  } catch (e) {}
+})();
+`;
+
+/** Make `tabId` behave as though it were the visible, focused tab. */
+async function keepTabAwake(debuggee) {
+  try {
+    await chrome.debugger.sendCommand(debuggee, 'Emulation.setFocusEmulationEnabled',
+                                      { enabled: true });
+  } catch {}
+  try {
+    await chrome.debugger.sendCommand(debuggee, 'Page.setWebLifecycleState',
+                                      { state: 'active' });
+  } catch {}
+  // Survives navigation...
+  try {
+    await chrome.debugger.sendCommand(debuggee, 'Page.addScriptToEvaluateOnNewDocument',
+                                      { source: KEEP_VISIBLE_JS });
+  } catch {}
+  // ...and applies to the document already loaded.
+  try {
+    await chrome.debugger.sendCommand(debuggee, 'Runtime.evaluate',
+                                      { expression: KEEP_VISIBLE_JS });
+  } catch {}
+}
+
+/** Poll `expression` until it is truthy or `ms` runs out. */
+async function waitFor(debuggee, expression, ms, step) {
+  const until = Date.now() + ms;
+  for (;;) {
+    if (JOB && JOB.stopped) return false;
+    try { if (await cdpEval(debuggee, expression)) return true; } catch {}
+    if (Date.now() >= until) return false;
+    await sleep(step || 250);
+  }
+}
+
+const SHELL_PROBE = `
+  (() => {
+    const plus = document.querySelector('[aria-label="Add a Server"]')
+              || document.querySelector('[aria-label="Add Server"]')
+              || document.querySelector('[data-list-item-id="guildsnav___create-join-button"]');
+    return !!plus && document.readyState !== 'loading';
+  })();
+`;
+
+/** Has Discord's guild rail actually rendered? */
+const waitForShell = (debuggee, ms) => waitFor(debuggee, SHELL_PROBE, ms, 500);
+
+/** Wait for any Discord modal to appear. */
+const waitForDialog = (debuggee, ms) =>
+  waitFor(debuggee, `!!document.querySelector('[role="dialog"]')`, ms, 250);
+
+/**
+ * Get the shell back after waitForShell gave up: send the adder tab to
+ * /channels/@me and wait again. @me is the cheapest page Discord will render
+ * the rail on, and it is also where the join dialog is least likely to be
+ * covered by some server's own modal. True if the rail is up afterwards.
+ */
+async function repairAdderTab(debuggee, tabId) {
+  try {
+    banner(debuggee, 'Discord tab is not responding — reloading it').catch(() => {});
+    await chrome.tabs.update(tabId, { url: 'https://discord.com/channels/@me' });
+  } catch {
+    try { await chrome.tabs.reload(tabId); } catch { return false; }
+  }
+  await sleep(3000);
+  return await waitForShell(debuggee, 30000);
+}
+
+/**
+ * Coordinates of the Add-a-Server "+", or null once `ms` runs out.
+ *
+ * Two fixes over the old one-shot probe. It keeps trying, and it measures the
+ * rect in a SEPARATE evaluation after scrollIntoView rather than in the same
+ * tick: with ~70 guilds in the rail the button sits far below the fold
+ * (measured live: top 1783px against an 889px viewport) and the same-tick rect
+ * can still be the pre-scroll one, so the old `r.bottom <= innerHeight` test
+ * rejected a button that was about to be perfectly clickable.
+ */
+async function findAddServerButton(debuggee, ms) {
+  const SELS = '[aria-label="Add a Server"], [aria-label="Add Server"], '
+             + '[data-list-item-id="guildsnav___create-join-button"]';
+  const SEL_JSON = JSON.stringify(SELS);
+  const until = Date.now() + ms;
+  for (;;) {
+    if (JOB && JOB.stopped) return null;
+    try {
+      // 1. Scroll it into view...
+      const seen = await cdpEval(debuggee, `
+        (() => {
+          const el = document.querySelector(${SEL_JSON});
+          if (!el) return false;
+          try { el.scrollIntoView({ block: 'center' }); } catch {}
+          return true;
+        })();
+      `);
+      if (seen) {
+        // 2. ...and measure only once the scroll has had a frame to land.
+        await sleep(150);
+        const raw = await cdpEval(debuggee, `
+          (() => {
+            const el = document.querySelector(${SEL_JSON});
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            if (r.width < 4 || r.height < 4) return null;
+            if (r.bottom <= 0 || r.top >= innerHeight) return null;
+            // Clamp into the viewport. A click dispatched at a coordinate the
+            // rail has since scrolled past lands on a neighbouring guild icon,
+            // which silently navigates instead of opening the dialog — one of
+            // the ways "Create Your Server dialog did not open" was reached.
+            const y = Math.min(Math.max(r.top + r.height / 2, 4), innerHeight - 4);
+            return JSON.stringify({ x: r.left + r.width / 2, y });
+          })();
+        `);
+        if (raw) { try { return JSON.parse(raw); } catch {} }
+      }
+    } catch {}
+    if (Date.now() >= until) return null;
+    await sleep(400);
+  }
+}
+
+/** Everything that must happen when a join attempt is refused by Discord.
+ *
+ * Called from TWO places, which is the whole point of it being a function:
+ * after the Join Server button is clicked and the modal reports an error,
+ * and — added later — when no Join Server button could be found at all,
+ * because a capped account gets the refusal instead of the button and that
+ * path used to return early without ever running the cap branch.
+ */
+async function handleJoinFailure(debuggee, err) {
+  banner(debuggee, 'SKIP: ' + err).catch(() => {});
+  if (/account limited|join rate limit/.test(err)) {
+    JOB._cooldownUntil = Date.now() + (5 + Math.random() * 5) * 60_000;
+    sendAlert('Discord rate-limited this account. Pausing 5-10 min.').catch(() => {});
+  }
+  // ACCOUNT_SERVER_CAP_V1 (2026-11-23): "You must leave a server first" --
+  // Discord's hard server cap. Every subsequent join on this account will
+  // fail the same way. Halt the whole job and tell the user to free slots
+  // or switch accounts.
+  if (/account at server cap/.test(err)) {
+    if (JOB) JOB.stopped = true;
+    // STOPPING THE JOB IS NOT ENOUGH — IT COMES STRAIGHT BACK.
+    //
+    // JOB.stopped ends the current run of invites, but _autoRejoinTick
+    // fires every two minutes, sees no JOB, and starts a brand new one.
+    // So an account at Discord's hard cap went: hit the cap, stop, wait
+    // two minutes, start again, hit the cap again — for ever. The owner
+    // watched it keep opening "Join a Server" and getting "You must leave
+    // a server first to join." instead of moving on to what it should be
+    // doing, which is verifying the ~100 servers it is already in.
+    //
+    // _joinPaused is the DURABLE flag built for exactly this (see its
+    // block near _autoRejoinTick): nothing in this file clears it, so the
+    // tick stops starting jobs until the bot lifts it — which it does via
+    // _bomba_join_resume as soon as the account is no longer capped, or
+    // when a worker picks up a different account.
+    try {
+      await chrome.storage.local.set({
+        _joinPaused: {
+          reason: "Discord's server cap reached — nothing more can be joined "
+                  + 'on this account',
+          at: Date.now(),
+        },
+      });
+      console.log('[BOMBA] server cap reached — joining PAUSED for this account');
+    } catch {}
+    sendAlert("Account is at Discord's server limit (100 / 200 with Nitro). Joining is paused for it; the bot will keep verifying the servers it is already in. Leave some servers or use a different Discord account to resume.").catch(() => {});
+  }
+  return { ok: false, reason: err };
+}
+
+// ============================================================================
 // SINGLE JOIN — the 8-step flow
 // ============================================================================
-async function joinOneServer(invite_code) {
+// `item_guild_id` lets the failure path ask Discord whether the join
+// actually worked, instead of trusting the URL alone.
+async function joinOneServer(invite_code, item_guild_id) {
   let tabId = JOB.discordTabId;
   if (tabId) { try { await chrome.tabs.get(tabId); } catch { tabId = null; } }
   if (!tabId) {
     const tabs = await chrome.tabs.query({ url: ['https://discord.com/*'] });
-    if (!tabs.length) return { ok: false, reason: 'no discord tab — open discord.com' };
-    tabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+    if (!tabs.length) {
+      // Transient: the tab is mid-navigation (an hCaptcha hop leaves
+      // discord.com for a moment), not a verdict on this invite. It fired 42
+      // times in 24h on one worker, and each one blacklisted a good server
+      // for a day.
+      return { ok: false, transient: true,
+               reason: 'no discord tab right now — will retry this invite' };
+    }
+    // Lowest tab id, NOT most-recently-accessed. Chrome hands ids out
+    // monotonically, so the lowest is the oldest: the bot opens the join tab
+    // first and its verify tab second. Sorting by lastAccessed here is the
+    // very bug startJob documents — the moment the bot touched its verify tab
+    // that tab became tabs[0] and the adder started clicking, navigating and
+    // (now) reloading the tab the bot was mid-verification on.
+    tabs.sort((a, b) => (a.id || 0) - (b.id || 0));
     tabId = tabs[0].id; JOB.discordTabId = tabId;
   }
+  // BRING THE JOIN TAB TO THE FRONT BEFORE DRIVING IT.
+  //
+  // Owner report: "u should click on the first tab instead of second tab so
+  // the joining servers begins". Exactly right. The window holds two Discord
+  // tabs — this one, which the extension joins on, and the bot's verification
+  // tab, which the bot navigates constantly and which therefore ends up being
+  // the one on screen. Whichever tab is in front is the only one Chrome lays
+  // out and scrolls promptly; a background tab gets deferred rendering, so the
+  // + button, the invite dialog and the Join button are hunted for in a UI
+  // that has stopped keeping itself current. That is the "Create Your Server
+  // dialog did not open" / "invite input not found" family of failures, and it
+  // is why clicking this tab by hand makes joining start working.
+  //
+  // keepTabAwake below is still needed and is not a substitute: it makes the
+  // PAGE believe it is visible (document.visibilityState, focus, lifecycle),
+  // which Chrome's renderer scheduling does not fully honour for a tab that is
+  // genuinely not the selected one.
+  //
+  // Only the TAB is selected, never the window — focusing the window would
+  // snatch the desktop away from whatever the owner is doing.
+  try { await chrome.tabs.update(tabId, { active: true }); } catch {}
+
   const debuggee = { tabId };
   try { await chrome.debugger.attach(debuggee, '1.3'); } catch (e) {
     if (!/already attached/i.test(e.message)) return { ok: false, reason: 'debugger attach: ' + e.message };
   }
   try { await chrome.debugger.sendCommand(debuggee, 'Page.enable'); } catch {}
-  // Keep the tab working when unfocused.
-  try { await chrome.debugger.sendCommand(debuggee, 'Emulation.setFocusEmulationEnabled', { enabled: true }); } catch {}
-  try { await chrome.debugger.sendCommand(debuggee, 'Page.setWebLifecycleState', { state: 'active' }); } catch {}
+  // Keep the tab working when unfocused AND when it is not on screen at all —
+  // see keepTabAwake for why focus emulation alone was not enough.
+  await keepTabAwake(debuggee);
   // BG_IFRAME_KEEPALIVE_V1 (2026-11-23): owner complaint -- NopeCha stops
   // solving in background tabs. hCaptcha is a cross-origin iframe; Chrome
   // throttles its timers independently from the main tab. Target.discoverTargets
@@ -1663,16 +1992,52 @@ async function joinOneServer(invite_code) {
 
   try {
     // 1. Click + (Add a Server) in the left sidebar.
+    //
+    // Wait for it instead of probing once. If it still is not there the TAB is
+    // the problem and not this invite, so repair the tab and try again; only
+    // then give up, and give up TRANSIENTLY so the invite goes back in the
+    // queue rather than being spent (and blacklisted for 24h) on a no-op.
+    // SCROLL, THEN MEASURE — NOT BOTH IN THE SAME BREATH.
+    //
+    // The shipped lookup called scrollIntoView and read getBoundingClientRect
+    // in one evaluate. The scroll has not landed by then: the rect returned is
+    // the one from BEFORE the scroll, so the guard `r.top >= 0 &&
+    // r.bottom <= innerHeight` rejects a button that is about to be perfectly
+    // visible, and the invite dies as "+ button not found".
+    //
+    // It bites hardest on a tab that is not on screen, which is the owner's
+    // report: Chrome defers layout and scrolling for a tab nobody is looking
+    // at, so the stale-rect window is wider there than on a focused one.
+    // keepTabAwake above makes the page believe it is visible, but it cannot
+    // make a scroll that was requested one millisecond ago already be finished.
+    //
+    // THIS IS NOT PACING. It is one frame for a scroll to land, and it does
+    // not touch any gap, retry budget or wait between invites -- those are the
+    // extension's own and stay exactly as they shipped. The y coordinate is
+    // also clamped into the viewport, because a click dispatched at a point
+    // the rail has since scrolled past lands on a neighbouring guild icon,
+    // which silently navigates instead of opening the dialog.
+    const PLUS_SELS = "['[aria-label=\"Add a Server\"]', '[aria-label=\"Add Server\"]', '[data-list-item-id=\"guildsnav___create-join-button\"]']";
+    await cdpEval(debuggee, `
+      (() => {
+        for (const s of ${PLUS_SELS}) {
+          const el = document.querySelector(s);
+          if (el) { try { el.scrollIntoView({ block: 'center' }); } catch {} return true; }
+        }
+        return false;
+      })();
+    `);
+    await sleep(150);
     const plusBtn = await cdpEval(debuggee, `
       (() => {
-        const sels = ['[aria-label="Add a Server"]', '[aria-label="Add Server"]', '[data-list-item-id="guildsnav___create-join-button"]'];
-        for (const s of sels) {
+        for (const s of ${PLUS_SELS}) {
           const el = document.querySelector(s);
-          if (el) {
-            try { el.scrollIntoView({ block: 'center' }); } catch {}
-            const r = el.getBoundingClientRect();
-            if (r.width >= 4 && r.top >= 0 && r.bottom <= innerHeight) return { x: r.left + r.width/2, y: r.top + r.height/2 };
-          }
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 4 || r.height < 4) continue;
+          if (r.bottom <= 0 || r.top >= innerHeight) continue;
+          const y = Math.min(Math.max(r.top + r.height / 2, 4), innerHeight - 4);
+          return { x: r.left + r.width / 2, y };
         }
         return null;
       })();
@@ -1684,6 +2049,7 @@ async function joinOneServer(invite_code) {
     // input events. Entropy is targeted to the verify window only.
     banner(debuggee, 'clicking +').catch(() => {});
     await cdpClick(debuggee, plusBtn);
+
     await sleep(1000);
 
     // 2. Click "Join a Server" tile in the Create Your Server dialog.
@@ -1773,7 +2139,10 @@ async function joinOneServer(invite_code) {
         })();
       `);
     }
-    if (!filled) return { ok: false, reason: 'invite input not found' };
+    if (!filled) {
+      return { ok: false, transient: true,
+               reason: 'invite input not found — will retry this invite' };
+    }
     await sleep(500);
 
     // 4. Click the Join / Accept button in the top-most dialog.
@@ -1841,7 +2210,25 @@ async function joinOneServer(invite_code) {
         return { x: r.left + r.width/2, y: r.top + r.height/2, text: (b.textContent || b.value || '').trim().slice(0, 40) };
       })();
     `);
-    if (!joinBtn) return { ok: false, reason: 'Join Server button not found (checked text, aria-label, primary CTA fallback)' };
+    if (!joinBtn) {
+      // NO BUTTON IS NOT THE SAME AS NO ERROR.
+      //
+      // Discord validates an invite the moment it is pasted. When the account
+      // is at the 100-guild cap it renders "You must leave a server first to
+      // join." IN PLACE OF a usable Join Server button — so this early return
+      // fired with reason 'Join Server button not found' and the cap branch
+      // below, the only thing that pauses joining and starts the Bomba
+      // handover, was never reached. _autoRejoinTick then took the next invite
+      // and did it all again, which is exactly what the owner watched happen:
+      // the refusal on screen, and the extension still grinding through
+      // invites instead of going to Bomba.
+      //
+      // So: ask detectJoinError BEFORE giving up on the button, and route any
+      // answer through the same handler the post-click path uses.
+      const preErr = await detectJoinError(debuggee);
+      if (preErr) return await handleJoinFailure(debuggee, preErr);
+      return { ok: false, reason: 'Join Server button not found (checked text, aria-label, primary CTA fallback)' };
+    }
     banner(debuggee, 'join button matched: "' + (joinBtn.text || '?') + '"').catch(() => {});
     checkStop();
     // HCAPTCHA_ENTROPY_LOOP_V2 (2026-11-23): removed the pre-click entropy
@@ -1854,22 +2241,7 @@ async function joinOneServer(invite_code) {
 
     // Error check before captcha wait (invalid invite, rate limit, etc).
     const err = await detectJoinError(debuggee);
-    if (err) {
-      banner(debuggee, 'SKIP: ' + err).catch(() => {});
-      if (/account limited|join rate limit/.test(err)) {
-        JOB._cooldownUntil = Date.now() + (5 + Math.random() * 5) * 60_000;
-        sendAlert('Discord rate-limited this account. Pausing 5-10 min.').catch(() => {});
-      }
-      // ACCOUNT_SERVER_CAP_V1 (2026-11-23): "You must leave a server first" --
-      // Discord's hard server cap. Every subsequent join on this account will
-      // fail the same way. Halt the whole job and tell the user to free slots
-      // or switch accounts.
-      if (/account at server cap/.test(err)) {
-        if (JOB) JOB.stopped = true;
-        sendAlert("Account is at Discord's server limit (100 / 200 with Nitro). Leave some servers or use a different Discord account, then restart the run.").catch(() => {});
-      }
-      return { ok: false, reason: err };
-    }
+    if (err) return await handleJoinFailure(debuggee, err);
     banner(debuggee, 'waiting for captcha...').catch(() => {});
 
     // 5 + 6. Wait for NopeCha. HARD RULE: iframe present ⇒ touch nothing.
@@ -1892,6 +2264,9 @@ async function joinOneServer(invite_code) {
     const captchaDeadline = Date.now() + 90_000;
     let finalState = 'waiting';
     let clearStreak = 0;
+    // What the state probe actually returned, per outcome. Reported in the
+    // skip reason so a failure is diagnosable from the log alone.
+    const _seen = {};
     // 80 polls x 500ms = 40s continuous ambiguous before give-up.
     const CLEAR_STREAK_NEEDED = 80;
     try {
@@ -1907,6 +2282,15 @@ async function joinOneServer(invite_code) {
             return 'maybe';
           })();
         `);
+        // COUNT WHAT WE ACTUALLY SAW. `finalState = s || 'waiting'` silently
+        // turned a NULL read — a dead debugger session, a tab another client
+        // grabbed, any CDP error — into "the captcha is still up". A blind
+        // probe and a real 90-second challenge then produced byte-identical
+        // outcomes, so "captcha not solved" could never be trusted to mean a
+        // captcha was involved at all. Tally the reads so the reason string
+        // can say which it was.
+        _seen[s === null || s === undefined ? 'null' : s] =
+          (_seen[s === null || s === undefined ? 'null' : s] || 0) + 1;
         finalState = s || 'waiting';
         if (s === 'joined') break;
         if (s === 'maybe') {
@@ -2079,8 +2463,51 @@ async function joinOneServer(invite_code) {
           return { ok: false, reason: 'captcha retry failed -- skipped' };
         }
       } else {
-        banner(debuggee, 'SKIP: no retry button found').catch(() => {});
-        return { ok: false, reason: 'captcha not solved / join did not complete -- skipped' };
+        // THIS BRANCH IS NOT A CAPTCHA VERDICT, AND SAYING SO WAS LYING.
+        //
+        // It is reached when the retry Join-button lookup returned nothing —
+        // which also happens when the dialog closed, when the eval failed, and
+        // critically when Discord REFUSED the join for its own reasons (rate
+        // limit, anti-raid, expired invite, server full). All of those were
+        // being reported as "captcha not solved", which is why 14 of 21
+        // attempts looked like a captcha problem. Worse, the real rate-limit
+        // cooldown below never fired, so the bot kept hammering an account
+        // Discord had already told it to back off from.
+        //
+        // So before blaming the captcha: ask Discord twice.
+        //   1. Are we IN the server? A join that worked but left the URL in an
+        //      unexpected shape was being thrown away and the server
+        //      blacklisted for 24h.
+        //   2. If not, what did Discord actually say? Re-read the error.
+        const _tok = JOB && JOB.discordToken;
+        if (_tok && item_guild_id) {
+          try {
+            const g = await fetch('https://discord.com/api/v9/users/@me/guilds',
+                                  { headers: { Authorization: _tok },
+                                    signal: AbortSignal.timeout(6000) });
+            if (g.ok) {
+              const arr = await g.json().catch(() => null);
+              if (Array.isArray(arr)
+                  && arr.some((x) => x && String(x.id) === String(item_guild_id))) {
+                banner(debuggee, 'already in — the join DID work').catch(() => {});
+                return { ok: true, note: 'confirmed via /users/@me/guilds' };
+              }
+            }
+          } catch {}
+        }
+        const lateErr = await detectJoinError(debuggee).catch(() => null);
+        if (lateErr) {
+          banner(debuggee, 'SKIP: ' + lateErr).catch(() => {});
+          if (/account limited|join rate limit/.test(lateErr)) {
+            JOB._cooldownUntil = Date.now() + (5 + Math.random() * 5) * 60_000;
+            sendAlert('Discord rate-limited this account. Pausing 5-10 min.').catch(() => {});
+          }
+          return { ok: false, reason: lateErr };
+        }
+        const _tally = Object.entries(_seen).map(([k, v]) => k + '=' + v).join(' ');
+        banner(debuggee, 'SKIP: join did not complete').catch(() => {});
+        return { ok: false,
+                 reason: 'join did not complete [' + (_tally || 'no reads') + ']' };
       }
     } else {
       banner(debuggee, 'captcha cleared').catch(() => {});
@@ -3695,8 +4122,7 @@ async function startVerifier(tabId) {
     if (!/already attached/i.test(e.message)) { VERIFIER_JOB = null; return { error: 'attach: ' + e.message }; }
   }
   try { await chrome.debugger.sendCommand(debuggee, 'Page.enable'); } catch {}
-  try { await chrome.debugger.sendCommand(debuggee, 'Emulation.setFocusEmulationEnabled', { enabled: true }); } catch {}
-  try { await chrome.debugger.sendCommand(debuggee, 'Page.setWebLifecycleState', { state: 'active' }); } catch {}
+  await keepTabAwake(debuggee);
   // BG_IFRAME_KEEPALIVE_V1: auto-attach to child iframes (hCaptcha) with
   // flatten:true so focus/lifecycle emulation propagates through them.
   try {
@@ -4540,23 +4966,41 @@ function pushTaskUpdate(guild_id, state, reason) {
   chrome.runtime.sendMessage({ kind: 'task-update', guild_id, state, reason }).catch(() => {});
 }
 
-let _persistPending = {};
-let _persistTimer = null;
+// A DEBOUNCE TIMER IS NOT SAFE IN AN MV3 SERVICE WORKER.
+//
+// This used to park each outcome in a module-scope object and flush it from a
+// setTimeout 1.5 s later. Both halves die when Chrome suspends the worker,
+// which it does aggressively between the long CDP awaits a join is made of —
+// the pending batch is gone and the timer never fires. The flush is also
+// guarded on `JOB?.discordUserId`, so anything landing after a job ends is
+// dropped outright.
+//
+// Measured on the owner's two live profiles on 2026-12-03: `_jobCursor` was
+// advancing on both (invites being worked through right then), while the
+// newest entry in joinStateByUser was 2816 and 2799 minutes old — 47 hours of
+// joins with no record of a single one. That blackout is why "it is not
+// joining / it is not reaching the cap" could not be answered from the data:
+// the data had stopped being written.
+//
+// chrome.storage.local.set is cheap and one write per join outcome is nothing
+// next to the join itself, so the debounce buys nothing worth this. Write
+// immediately, and serialise through a promise chain so two outcomes landing
+// together cannot read-modify-write over each other.
+let _persistChain = Promise.resolve();
 function persistJoinStateDebounced(guild_id, state, reason) {
-  _persistPending[guild_id] = { state, reason, ts: Date.now() };
-  if (_persistTimer) return;
-  _persistTimer = setTimeout(async () => {
-    _persistTimer = null;
-    const batch = _persistPending; _persistPending = {};
+  const entry = { state, reason, ts: Date.now() };
+  // Captured NOW. By the time the chain runs, JOB may be null or replaced.
+  const uid = JOB && JOB.discordUserId ? String(JOB.discordUserId) : '';
+  if (!uid || !guild_id) return;
+  _persistChain = _persistChain.then(async () => {
     try {
-      const uid = JOB?.discordUserId; if (!uid) return;
       const s = await chrome.storage.local.get(['joinStateByUser']);
-      const all = s.joinStateByUser || {};
+      const all = (s && s.joinStateByUser) || {};
       all[uid] = all[uid] || {};
-      for (const [gid, v] of Object.entries(batch)) all[uid][gid] = v;
+      all[uid][guild_id] = entry;
       await chrome.storage.local.set({ joinStateByUser: all });
     } catch {}
-  }, 1500);
+  }).catch(() => {});
 }
 
 async function debugDetachSafe(tabId) {

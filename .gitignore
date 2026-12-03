@@ -15,6 +15,12 @@ ips.txt
 
 # Browser profiles hold LIVE Discord session cookies and tokens. Committing one
 # is equivalent to publishing the accounts themselves.
+# EVERY chrome_* directory, not just the ones named "*_profile". The named
+# patterns below missed throwaway debug profiles (chrome_auditdbg_9489,
+# chrome_card_probe_9483, chrome_bomba_live_probe_9471), and `git check-ignore`
+# confirmed their Default/Cookies were NOT ignored — one `git add -A` would
+# have published live Discord and panel sessions.
+chrome_*/
 chrome_bot_profile/
 chrome_bot_profile_*/
 chrome_bomba_audit_profile/
